@@ -1,0 +1,5 @@
+# Lets pytest import the packages in src/ without setting PYTHONPATH by hand.
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent / "src"))
