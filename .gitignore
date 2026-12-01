@@ -15,3 +15,6 @@ checkpoints/
 *.pt
 *.pth
 *.bin
+indexes/
+*.npz
+.pytest_cache/
