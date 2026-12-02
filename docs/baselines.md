@@ -1,0 +1,148 @@
+# Baselines module (`src/baselines`)
+
+Owner: Haosen Zhang. Qwen generation with IRCoT and ReAct controllers, with or without per-hop
+verification, writing one `Run` record (docs/interfaces.md) per question with a step log.
+Needs a GPU for Qwen; everything else (tests, `--fake-llm` dry runs) runs on CPU.
+
+## 1. Run (Colab)
+
+```bash
+pip install -r requirements.txt
+# One smoke run per method; the indexes come from the retrieval module (docs/retrieval.md).
+PYTHONPATH=src python -m baselines.run --dataset morehopqa --method ircot \
+    --index-root /content/drive/MyDrive/557_final/indexes \
+    --out /content/drive/MyDrive/557_final/runs/<run_id>/morehopqa_ircot.jsonl --limit 10
+PYTHONPATH=src python -m baselines.run --dataset meqa --split dev --method react \
+    --index-root /content/drive/MyDrive/557_final/indexes \
+    --out /content/drive/MyDrive/557_final/runs/<run_id>/meqa_react.jsonl --limit 10
+```
+
+| flag | meaning |
+|---|---|
+| `--method ircot\|react` | controller |
+| `--limit N`, `--qids-file f` | which questions (`--qids-file` = one qid per line, e.g. the 50-question dev pilot from evaluation) |
+| `--split` | MEQA official split; MoreHopQA has none |
+| `--scope corpus\|article` | retrieve from the whole corpus, or only the question's `oracle_doc_ids`. Default: `article` for MEQA, `corpus` for MoreHopQA (see §5) |
+| `--verifier module:function` | per-hop verification, e.g. `verification:verify` once that module exists |
+| `--config` | defaults to `configs/pilot.yaml` (model, revision, `top_k`, `max_hops`, `max_repairs_per_hop`, seed) |
+| `--backend ollama --model <tag>` | use a model served by Ollama (`--ollama-url`, `--num-thread`; read from `LLM_NATIVE_URL`, `LLM_MODEL`, `CLAD_LLM_NUM_THREAD` when run inside the Turing `serve_job.sh`) |
+| `--fake-llm` | stub that always answers "unknown": tests the pipeline without a GPU |
+| `--log-prompts` | also store full prompts in the trace (large) |
+
+Re-running with the same `--out` skips questions already written, so an interrupted Colab session
+resumes. Questions that raise an error are printed and not written, so the next run retries them.
+
+From Python:
+
+```python
+import sys; sys.path.append("src")
+from retrieval import load_retriever, load_questions
+from baselines import IRCoT, ReAct, QwenLLM
+
+llm = QwenLLM("Qwen/Qwen3.5-4B", revision=None)       # pin a commit hash before evaluation
+r = load_retriever("morehopqa", INDEX_ROOT)
+q = load_questions("morehopqa", INDEX_ROOT)[0]        # gold fields removed by default
+run = IRCoT(llm, r).run(q)                            # or ReAct(llm, r, verifier=verify)
+run.to_dict()
+```
+
+## 2. Output: one JSON line per question
+
+The `Run` fields of docs/interfaces.md: `question_id`, `method` (`ircot`, `react`, `ircot+verify`,
+`react+verify`), `steps` (accepted only), `final_answer`, `abstained`, `input_tokens`,
+`output_tokens`, `retrieval_calls`, `model_revisions`, `code_commit` (`-dirty` if uncommitted
+changes), `config`. Extras:
+
+- `config` also holds `dataset`, `split`, `scope`, `index_version`, `generator`, `seed`, `verifier`
+  and the controller settings, so a line is self-describing.
+- `stop_reason`: `answered`, `max_hops` (forced final answer after six hops), `unsupported_step`
+  (verification failed after the repair, so the run abstained), or `*_empty` if the answer was empty
+  (counted as abstained).
+- `trace`: the step log, in order. Each event is one of
+  `{"type": "llm", "purpose": "step|propose|answer|final|rewrite", "output", "input_tokens", "output_tokens"}`,
+  `{"type": "retrieve", "query", "passage_ids", "scores"}`,
+  `{"type": "verdict", "candidate", "status", "feedback"}`,
+  `{"type": "repair", "attempt", "query"}`, `{"type": "parse_error", "detail"}`.
+  Rejected candidates appear only here, never in `steps`.
+- `seconds`: wall time for the question.
+
+Token counts are Qwen tokenizer counts of the full prompt and the new tokens, summed over all calls
+of the question (the verifier's own tokens are not included; the verification module records those).
+
+## 3. Controllers
+
+**IRCoT** (Trivedi et al., 2023). Retrieve `top_k` with the question. Then repeat: the model writes
+the next single reasoning sentence from all passages gathered so far; retrieve again with that sentence
+as the query and add the new passages (newest kept, at most 15). It stops when the model writes
+`So the answer is: ...`. A step is `Step(subquestion="", query=<query that fetched the latest
+passages>, answer=<reasoning sentence>, passage_ids=<passages in the prompt>)`.
+IRCoT has no explicit sub-questions, so per-hop scoring has to match sentences against gold hops.
+
+**ReAct** (Yao et al., 2023). Each hop is two calls: the model writes `Thought: ...` and
+`Action: Search[query]` or `Action: Finish[answer]`; after a search, a second call states the hop's
+answer from the `top_k` passages in one sentence. A step is `Step(subquestion=<thought>, query, answer,
+passage_ids)`. Earlier hops appear in the prompt as their accepted steps, not raw passages, to keep
+prompts short. If the model gives no valid action, the thought is used as the search query.
+
+**Shared rules** (docs/interfaces.md): greedy decoding; only accepted steps enter the history; at most
+`max_hops` = 6 proposed hops, then one forced final-answer call from the accepted steps.
+With a verifier, each candidate step is checked with
+`verify(question, accepted_history, candidate, passages_the_model_saw) -> Verdict`; if it is not
+`supported`, the generator rewrites the query using the verifier's feedback, retrieves, regenerates the
+step and it is verified once more (`max_repairs_per_hop` = 1). Still unsupported means abstain. A dict
+`{"status", "feedback"}` is accepted in place of a `Verdict`. IRCoT final answers are not verified
+(they are not steps); in IRCoT a repair may also end the run if the model concludes.
+
+Prompts (`prompts.py`) use one hand-written example ("Night Harbor", invented), not dataset questions.
+Qwen's thinking mode is off (`enable_thinking=False`) and any `<think>` block is stripped.
+
+## 4. Tests
+
+`pytest -q tests/test_baselines.py` uses a scripted LLM and a fake retriever (plus a tiny real BM25
+index if scipy is installed). It checks parsing, both controllers, repair then accept, abstain after one
+repair, the six-hop limit, article scope, that gold fields never reach a prompt, and runner resume.
+Not covered: real Qwen output. The prompts have not yet been tried on the real model.
+
+## 5. Open decisions (need team agreement)
+
+1. **MEQA scope.** Default here is `article` (retrieve within the question's own article), following
+   the retrieval module's suggestion (docs/retrieval.md §6.1); use `--scope corpus` for the stress test.
+2. **Pinned Qwen revision.** `generator_revision` in `configs/pilot.yaml` is still `null`. The runner
+   records the commit actually loaded, but pin it before the evaluation runs.
+3. **Verifier interface.** The controllers own the repair loop (query rewrite by Qwen, using the
+   verifier's feedback). If the verification module wants to own repair instead, it can subclass
+   `Controller._check`.
+4. **Prompt tuning.** Tune on MoreHopQA dev groups / MEQA dev only, after evaluation fixes the split.
+
+## 6. Turing smoke runs (2026-12-01, `qwen3:30b-a3b-instruct-2507-q8_0` via Ollama, not the planned Qwen3.5-4B)
+
+Job 80035, after the fixes below; 10 MoreHopQA questions (first 10) and 20 MEQA dev questions
+(one per article, non-empty answers). Exact match / lenient (gold contained in prediction or the reverse):
+
+| run | EM | lenient | abstained | avg steps | avg retrievals |
+|---|---|---|---|---|---|
+| MoreHopQA IRCoT | 0.80 | 8/10 | 0 | 4.3 | 5.3 |
+| MoreHopQA ReAct | 0.60 | 6/10 | 0 | 2.5 | 2.5 |
+| MEQA IRCoT | 0.15 | 7/20 | 2 | 2.4 | 3.4 |
+| MEQA ReAct | 0.05 | 6/20 | 8 | 3.2 | 3.2 |
+
+Fixed while debugging MEQA (all covered by tests):
+- ReAct format slips (`Finish[x]` without `Action:`, `Search: q`) were parsed as invalid; the thought was
+  then searched and the run looped to six hops. 36 of 89 outputs in job 80031.
+- IRCoT steps: the model often wrote the whole chain in one reply; only the first line now counts, and
+  one-line calls stop at the newline.
+- "Not found in the passages" / "not enough information" final answers are now abstentions.
+
+Why MEQA stays low (for evaluation and prompt work):
+- Gold answers are event-argument spans, often pronouns or partial phrases ("him", "scene", "three",
+  "ypg destroyed Drones"); correct predictions like "Ahmad Khan Rahami" or "the finish line of the Boston
+  Marathon" fail exact match. A lenient or span-aware metric is needed (evaluation's decision).
+- Retrieval is not the bottleneck: the gold string appears in a retrieved passage for 19-20 of 20.
+- The model ignores the event order the question asks for ("after X", "caused by X") and
+  answers about the most salient event; ReAct also gives up ("not found") on such questions.
+
+Then (job 80138, same questions): an event-order rule plus a second invented example in both prompts,
+and ReAct shows the passages after a "not found" hop and stops after two misses in a row (`max_misses`).
+Lenient: MEQA ReAct 6 -> 9/20 (abstentions 8 -> 4), MEQA IRCoT 7 -> 8/20, MoreHopQA ReAct 6 -> 7/10,
+MoreHopQA IRCoT 8/10 unchanged. Answers got longer ("on the airport road, close to ..."), probably from
+the "copy the exact words" rule; tightening it is the next step. Samples this small are noisy.
