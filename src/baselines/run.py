@@ -47,9 +47,14 @@ def load_config(path: str | None) -> dict:
     return yaml.safe_load(Path(path).read_text()) or {}
 
 
-def load_verifier(spec: str | None):
+def load_verifier(spec: str | None, cfg: dict | None = None):
     if not spec:
         return None
+    if spec in {"gemma", "verification", "verification:verify"}:
+        from verification import DEFAULT_MODEL, GemmaVerifier
+
+        cfg = cfg or {}
+        return GemmaVerifier(cfg.get("verifier", DEFAULT_MODEL), cfg.get("verifier_revision"))
     module, _, func = spec.partition(":")
     return getattr(importlib.import_module(module), func or "verify")
 
@@ -98,6 +103,7 @@ def run_all(controller: Controller, questions: list[dict], out: Path, extra: dic
             record["config"] = {**record.get("config", {}), **extra}
             record["code_commit"] = extra["code_commit"]
             record["seconds"] = round(time.time() - t0, 2)
+            record["latency_seconds"] = record["seconds"]
             if "error" in record:
                 # Do not write errored questions, so a resume retries them; log to stderr instead.
                 print(f"[{i}/{len(todo)}] {q['qid']} ERROR {record['error']}", file=sys.stderr, flush=True)
@@ -124,7 +130,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--scope", choices=["corpus", "article"], default=None,
                     help="retrieve from the whole corpus or the question's own passages "
                          "(default: article for MEQA, corpus for MoreHopQA)")
-    ap.add_argument("--verifier", default=None, help="module:function, e.g. verification:verify")
+    ap.add_argument("--verifier", default=None, help="gemma (uses model and revision from --config), or module:function")
     ap.add_argument("--fake-llm", action="store_true")
     ap.add_argument("--backend", choices=["hf", "ollama"], default="hf",
                     help="hf = transformers (config generator/generator_revision); ollama = a running Ollama server")
@@ -163,7 +169,7 @@ def main(argv: list[str] | None = None) -> None:
         except ImportError:
             pass
         llm = QwenLLM(cfg.get("generator", "Qwen/Qwen3.5-4B"), revision=cfg.get("generator_revision"))
-    controller = build_controller(args.method, llm, retriever, cfg, load_verifier(args.verifier), scope,
+    controller = build_controller(args.method, llm, retriever, cfg, load_verifier(args.verifier, cfg), scope,
                                   args.log_prompts)
     extra = {"dataset": args.dataset, "split": args.split, "scope": scope,
              "index_version": retriever.version, "generator": llm.name, "seed": cfg.get("seed"),

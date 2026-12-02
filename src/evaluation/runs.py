@@ -73,6 +73,10 @@ class Run:
 
     @property
     def verdicts(self) -> list[str]:
+        traced = [str(e["status"]).lower() for e in self.raw.get("trace", [])
+                  if e.get("type") == "verdict" and e.get("status")]
+        if traced:
+            return traced
         out = []
         for s in self.steps:
             v = s.get("verdict")

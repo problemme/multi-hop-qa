@@ -73,7 +73,12 @@ class _Episode:
         return hits
 
     def verify(self, history: list[Step], candidate: Step, passages: list[Passage]) -> Verdict:
-        verdict = _as_verdict(self.c.verifier(self.text, list(history), candidate, passages))
+        visible = [
+            {**p, "text": p["text"][:self.c.passage_chars]} for p in passages
+        ]
+        verdict = _as_verdict(self.c.verifier(self.text, list(history), candidate, visible))
+        if model := getattr(verdict, "model", None):
+            self.run.model_revisions[model] = verdict.revision
         self.run.trace.append({"type": "verdict", "candidate": candidate.to_dict(), **verdict.to_dict()})
         return verdict
 
@@ -161,7 +166,11 @@ class Controller:
             ep.note(type="repair", attempt=attempt + 1, query=new_query)
             step, final, passages = regenerate(new_query or candidate.query)
             if final is not None:
-                return "final", final
+                repaired = Step(ep.text, new_query or candidate.query, final,
+                                [p["passage_id"] for p in passages])
+                if ep.verify(history, repaired, passages).supported:
+                    return "final", final
+                break
             if step is None:
                 break
             candidate = step
