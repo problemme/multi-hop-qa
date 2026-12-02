@@ -3,6 +3,8 @@ verifier: google/gemma-4-E2B-it
 # Resolve and pin exact model revisions before evaluation.
 generator_revision: null
 verifier_revision: null
+# Quadro RTX 8000 (Turing) pilot uses FP16 for both Transformers models.
+inference_dtype: float16
 retriever: bm25
 top_k: 5
 max_hops: 6

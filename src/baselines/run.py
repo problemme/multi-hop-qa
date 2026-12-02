@@ -54,7 +54,8 @@ def load_verifier(spec: str | None, cfg: dict | None = None):
         from verification import DEFAULT_MODEL, GemmaVerifier
 
         cfg = cfg or {}
-        return GemmaVerifier(cfg.get("verifier", DEFAULT_MODEL), cfg.get("verifier_revision"))
+        return GemmaVerifier(cfg.get("verifier", DEFAULT_MODEL), cfg.get("verifier_revision"),
+                             dtype=cfg.get("inference_dtype", "auto"))
     module, _, func = spec.partition(":")
     return getattr(importlib.import_module(module), func or "verify")
 
@@ -168,12 +169,14 @@ def main(argv: list[str] | None = None) -> None:
             torch.manual_seed(cfg.get("seed", 42))
         except ImportError:
             pass
-        llm = QwenLLM(cfg.get("generator", "Qwen/Qwen3.5-4B"), revision=cfg.get("generator_revision"))
+        llm = QwenLLM(cfg.get("generator", "Qwen/Qwen3.5-4B"),
+                      revision=cfg.get("generator_revision"), dtype=cfg.get("inference_dtype", "auto"))
     controller = build_controller(args.method, llm, retriever, cfg, load_verifier(args.verifier, cfg), scope,
                                   args.log_prompts)
     extra = {"dataset": args.dataset, "split": args.split, "scope": scope,
              "index_version": retriever.version, "generator": llm.name, "seed": cfg.get("seed"),
              "verifier": args.verifier, "code_commit": code_commit()}
+    extra["transformers_dtype"] = cfg.get("inference_dtype", "auto")
     stats = run_all(controller, questions, Path(args.out), extra)
     print(json.dumps(stats))
 

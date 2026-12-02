@@ -86,5 +86,6 @@ def test_ircot_does_not_bypass_verification_with_repaired_final_answer():
 
 
 def test_cli_verifier_uses_config_without_loading_weights():
-    verifier = load_verifier("gemma", {"verifier": "test/model", "verifier_revision": "test-rev"})
-    assert (verifier.name, verifier.revision) == ("test/model", "test-rev")
+    verifier = load_verifier("gemma", {"verifier": "test/model", "verifier_revision": "test-rev",
+                                       "inference_dtype": "float16"})
+    assert (verifier.name, verifier.revision, verifier.dtype) == ("test/model", "test-rev", "float16")
