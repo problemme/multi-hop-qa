@@ -76,4 +76,10 @@ class Run:
     def to_dict(self) -> dict:
         d = asdict(self)
         d["steps"] = [s.to_dict() for s in self.steps]
+        verdicts = [event for event in self.trace if event["type"] == "verdict"]
+        if any("input_tokens" in event for event in verdicts):
+            for key in ("input_tokens", "output_tokens"):
+                d[key] = {"generator": d[key], "verifier": sum(event.get(key, 0) for event in verdicts)}
+        if self.method.endswith("+verify"):
+            d["repair_count"] = sum(event["type"] == "repair" for event in self.trace)
         return d
