@@ -1,0 +1,294 @@
+"""IRCoT and ReAct controllers.
+
+Both take a generator LLM, a retriever and, optionally, a verifier, and turn one question into a Run.
+
+    controller = IRCoT(llm, retriever)                      # no verification
+    controller = ReAct(llm, retriever, verifier=verify)     # per-hop verification + bounded repair
+    run = controller.run(question)                          # question = a load_questions() row
+
+Rules from docs/interfaces.md:
+- Only accepted steps enter the history.
+- A rejected step gets at most `max_repairs_per_hop` repairs: rewrite the query, retrieve,
+  regenerate, verify again. If it is still unsupported, the run abstains.
+- At most `max_hops` proposed hops. If the model has not answered by then, it is asked once
+  for a final answer from the accepted steps (stop_reason "max_hops").
+
+The verifier is any callable verify(question, accepted_history, candidate, passages) -> Verdict
+(a dict with "status" and "feedback" also works). Gold fields are never read here.
+"""
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from . import prompts as P
+from .llm import LLM
+from .types import Passage, Run, Step, Verdict
+
+Verifier = Callable[[str, list[Step], Step, list[Passage]], Any]
+
+# Output budgets per call type, in new tokens.
+MAX_NEW_TOKENS = {"step": 96, "propose": 96, "answer": 64, "final": 32, "rewrite": 32}
+# Calls whose output is one line. Stopping at the newline keeps the model from writing the whole
+# chain in one IRCoT step (seen with qwen3 on Turing, job 80033) and saves output tokens.
+STOP = {"step": ["\n"], "answer": ["\n"], "final": ["\n"], "rewrite": ["\n"]}
+
+
+def _as_verdict(v: Any) -> Verdict:
+    if isinstance(v, Verdict):
+        return v
+    if isinstance(v, dict):
+        return Verdict(v["status"], v.get("feedback", ""))
+    raise TypeError(f"verifier returned {type(v).__name__}; expected Verdict or dict")
+
+
+class _Episode:
+    """Bookkeeping for one question: token counts, retrieval calls and the step log."""
+
+    def __init__(self, controller: "Controller", question: dict):
+        self.c = controller
+        self.qid = question["qid"]
+        self.text = question["question"]
+        self.restrict = question.get("oracle_doc_ids") if controller.restrict_to_oracle else None
+        self.run = Run(question_id=self.qid, method=controller.method,
+                       model_revisions={controller.llm.name: controller.llm.revision})
+
+    def llm(self, messages: list[dict], purpose: str) -> str:
+        out = self.c.llm.complete(messages, max_new_tokens=self.c.max_new_tokens[purpose],
+                                  stop=STOP.get(purpose))
+        self.run.input_tokens += out.input_tokens
+        self.run.output_tokens += out.output_tokens
+        event = {"type": "llm", "purpose": purpose, "output": out.text,
+                 "input_tokens": out.input_tokens, "output_tokens": out.output_tokens}
+        if self.c.log_prompts:
+            event["messages"] = messages
+        self.run.trace.append(event)
+        return out.text
+
+    def retrieve(self, query: str) -> list[Passage]:
+        hits = self.c.retriever.retrieve(query, top_k=self.c.top_k, restrict_to=self.restrict, tag=self.qid)
+        self.run.retrieval_calls += 1
+        self.run.trace.append({"type": "retrieve", "query": query,
+                               "passage_ids": [h["passage_id"] for h in hits],
+                               "scores": [round(h["retrieval_score"], 4) for h in hits]})
+        return hits
+
+    def verify(self, history: list[Step], candidate: Step, passages: list[Passage]) -> Verdict:
+        verdict = _as_verdict(self.c.verifier(self.text, list(history), candidate, passages))
+        self.run.trace.append({"type": "verdict", "candidate": candidate.to_dict(), **verdict.to_dict()})
+        return verdict
+
+    def note(self, **event) -> None:
+        self.run.trace.append(event)
+
+
+class Controller:
+    method = "base"
+
+    def __init__(self, llm: LLM, retriever, verifier: Verifier | None = None, top_k: int = 5,
+                 max_hops: int = 6, max_repairs_per_hop: int = 1, restrict_to_oracle: bool = False,
+                 passage_chars: int = 1200, log_prompts: bool = False,
+                 max_new_tokens: dict[str, int] | None = None):
+        self.llm = llm
+        self.retriever = retriever
+        self.verifier = verifier
+        self.top_k = top_k
+        self.max_hops = max_hops
+        self.max_repairs_per_hop = max_repairs_per_hop
+        self.restrict_to_oracle = restrict_to_oracle
+        self.passage_chars = passage_chars
+        self.log_prompts = log_prompts
+        self.max_new_tokens = {**MAX_NEW_TOKENS, **(max_new_tokens or {})}
+
+    @property
+    def label(self) -> str:
+        """Method name as recorded in Run.method, e.g. "ircot" or "ircot+verify"."""
+        return self.method + ("+verify" if self.verifier else "")
+
+    def settings(self) -> dict:
+        return {"method": self.label, "top_k": self.top_k, "max_hops": self.max_hops,
+                "max_repairs_per_hop": self.max_repairs_per_hop if self.verifier else 0,
+                "restrict_to_oracle": self.restrict_to_oracle, "passage_chars": self.passage_chars,
+                "max_new_tokens": self.max_new_tokens, "decoding": "greedy"}
+
+    def run(self, question: dict) -> Run:
+        ep = _Episode(self, question)
+        ep.run.method = self.label
+        self._loop(ep)
+        ep.run.config = self.settings()
+        return ep.run
+
+    def _loop(self, ep: _Episode) -> None:
+        raise NotImplementedError
+
+    # Shared ending and verification logic -------------------------------------------------
+
+    def _finish(self, ep: _Episode, answer: str, reason: str) -> None:
+        if P.is_non_answer(answer):
+            # "Not found in the passages", "unknown", ... : the model gave up, so record an abstention.
+            ep.note(type="non_answer", output=answer)
+            return self._abstain(ep, f"{reason}_non_answer")
+        ep.run.final_answer = answer
+        ep.run.abstained = not answer
+        ep.run.stop_reason = reason if answer else f"{reason}_empty"
+
+    def _force_final(self, ep: _Episode, history: list[Step], reason: str = "max_hops") -> None:
+        answer = P.parse_final(ep.llm(P.final_answer_messages(ep.text, history), "final"))
+        self._finish(ep, answer, reason)
+
+    def _abstain(self, ep: _Episode, reason: str) -> None:
+        ep.run.final_answer = ""
+        ep.run.abstained = True
+        ep.run.stop_reason = reason
+
+    def _check(self, ep: _Episode, history: list[Step], candidate: Step, passages: list[Passage],
+               regenerate: Callable[[str], tuple[Step | None, str | None, list[Passage]]]):
+        """Verify a candidate and repair it if needed.
+
+        regenerate(new_query) retrieves with the new query and returns
+        (new candidate or None, final answer or None, passages the model saw).
+        Returns ("step", Step), ("final", answer) or ("abstain", None).
+        """
+        if self.verifier is None:
+            return "step", candidate
+        for attempt in range(self.max_repairs_per_hop + 1):
+            verdict = ep.verify(history, candidate, passages)
+            if verdict.supported:
+                return "step", candidate
+            if attempt == self.max_repairs_per_hop:
+                break
+            new_query = P.parse_query(
+                ep.llm(P.rewrite_messages(ep.text, history, candidate, verdict.feedback), "rewrite"))
+            ep.note(type="repair", attempt=attempt + 1, query=new_query)
+            step, final, passages = regenerate(new_query or candidate.query)
+            if final is not None:
+                return "final", final
+            if step is None:
+                break
+            candidate = step
+        return "abstain", None
+
+
+class IRCoT(Controller):
+    """Interleaving Retrieval with Chain-of-Thought (Trivedi et al., 2023).
+
+    Retrieve with the question; then repeat: write one reasoning sentence from all passages
+    gathered so far, and retrieve again using that sentence as the query. Stop when the model
+    writes "So the answer is: ...". Passages accumulate, newest kept, up to `max_passages`.
+    """
+    method = "ircot"
+
+    def __init__(self, *args, max_passages: int = 15, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.max_passages = max_passages
+
+    def settings(self) -> dict:
+        return {**super().settings(), "max_passages": self.max_passages}
+
+    def _merge(self, pool: list[Passage], new: list[Passage]) -> list[Passage]:
+        seen = {p["passage_id"] for p in new}
+        merged = [p for p in pool if p["passage_id"] not in seen] + new
+        return merged[-self.max_passages:]
+
+    def _generate(self, ep: _Episode, history: list[Step], pool: list[Passage], query: str):
+        text = ep.llm(P.ircot_messages(ep.text, history, pool, self.passage_chars), "step")
+        sentence, final = P.parse_ircot(text)
+        if final is not None:
+            return None, final
+        if not sentence:
+            return None, None
+        return Step("", query, sentence, [p["passage_id"] for p in pool]), None
+
+    def _loop(self, ep: _Episode) -> None:
+        history: list[Step] = []
+        query = ep.text
+        pool = self._merge([], ep.retrieve(query))
+        for _ in range(self.max_hops):
+            candidate, final = self._generate(ep, history, pool, query)
+            if final is not None:
+                return self._finish(ep, final, "answered")
+            if candidate is None:
+                ep.note(type="parse_error", detail="empty reasoning sentence")
+                continue
+
+            def regenerate(new_query: str):
+                nonlocal pool
+                pool = self._merge(pool, ep.retrieve(new_query))
+                step, fin = self._generate(ep, history, pool, new_query)
+                return step, fin, pool
+
+            outcome, value = self._check(ep, history, candidate, pool, regenerate)
+            if outcome == "abstain":
+                return self._abstain(ep, "unsupported_step")
+            if outcome == "final":
+                return self._finish(ep, value, "answered")
+            history.append(value)
+            ep.run.steps.append(value)
+            query = value.answer
+            pool = self._merge(pool, ep.retrieve(query))
+        self._force_final(ep, history)
+
+
+class ReAct(Controller):
+    """ReAct (Yao et al., 2023) with one search per hop.
+
+    Each hop: the model writes a Thought and an Action. Search[q] retrieves top_k passages and a
+    second call states the hop's answer from them, giving Step(subquestion=thought, query=q,
+    answer=fact). Finish[a] ends the run. Earlier hops are shown as their accepted steps,
+    not as raw passages, which keeps the prompt short.
+
+    A hop whose answer is "Not found in the passages" is a miss. After a miss the next proposal also
+    sees the passages that search returned, so it can change direction. After `max_misses` misses in
+    a row the model is asked for a final answer (stop_reason "misses"): in job 80035 it otherwise
+    rephrased the same search until the hop limit on 7 of 20 MEQA questions.
+    """
+    method = "react"
+
+    def __init__(self, *args, max_misses: int = 2, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.max_misses = max_misses
+
+    def settings(self) -> dict:
+        return {**super().settings(), "max_misses": self.max_misses}
+
+    def _answer(self, ep: _Episode, history: list[Step], thought: str, query: str):
+        passages = ep.retrieve(query)
+        text = ep.llm(P.react_answer_messages(ep.text, history, thought, passages, self.passage_chars),
+                      "answer")
+        return Step(thought, query, P.parse_step_answer(text), [p["passage_id"] for p in passages]), passages
+
+    def _loop(self, ep: _Episode) -> None:
+        history: list[Step] = []
+        misses, last_passages = 0, None
+        for _ in range(self.max_hops):
+            messages = P.react_propose_messages(ep.text, history, last_passages if misses else None,
+                                                self.passage_chars)
+            thought, action, arg = P.parse_react(ep.llm(messages, "propose"))
+            if action == "finish":
+                return self._finish(ep, arg, "answered")
+            if action == "invalid" or not arg:
+                # No usable Search[...]: search with the thought itself rather than wasting the hop.
+                ep.note(type="parse_error", detail="no Search[...] or Finish[...] action")
+                arg = thought or ep.text
+            thought = thought or arg
+            candidate, passages = self._answer(ep, history, thought, arg)
+
+            def regenerate(new_query: str):
+                step, seen = self._answer(ep, history, thought, new_query)
+                return step, None, seen
+
+            outcome, value = self._check(ep, history, candidate, passages, regenerate)
+            if outcome == "abstain":
+                return self._abstain(ep, "unsupported_step")
+            history.append(value)
+            ep.run.steps.append(value)
+            if P.is_non_answer(value.answer):
+                misses += 1
+                last_passages = [p for p in passages if p["passage_id"] in value.passage_ids] or passages
+                if misses >= self.max_misses:
+                    return self._force_final(ep, history, "misses")
+            else:
+                misses = 0
+        self._force_final(ep, history)
+
+
+CONTROLLERS = {"ircot": IRCoT, "react": ReAct}
