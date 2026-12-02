@@ -7,11 +7,15 @@ missing evidence, and empty answers are treated as insufficient evidence. The
 controller uses the feedback to rewrite the query and retry once with the
 default pilot settings. A second rejection causes abstention.
 
-## Run on Colab
+## Run on Colab or RTX 8000
 
 Use a CUDA runtime, install the repository requirements, and use
 Transformers 5.10.1 or later for the Gemma 4 integration. Accept the model
 terms on Hugging Face and authenticate the runtime with your own account.
+
+The default pilot config sets `inference_dtype: float16` for both Qwen and
+Gemma when loaded through Transformers on RTX 8000. Ollama controls its own
+model precision. Custom configs can override `inference_dtype`.
 
 Set `verifier_revision` and `generator_revision` in your run config to the
 exact model commits before running comparative experiments. Then run from the

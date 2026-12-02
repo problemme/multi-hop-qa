@@ -56,9 +56,11 @@ def parse_verdict(text: str) -> Verdict:
 class GemmaVerifier:
     """A callable verifier with lazy model loading and an injectable completion backend."""
 
-    def __init__(self, model: str = DEFAULT_MODEL, revision: str | None = None, *, backend=None):
+    def __init__(self, model: str = DEFAULT_MODEL, revision: str | None = None, *,
+                 dtype: str = "auto", backend=None):
         self.name = model
         self.revision = revision
+        self.dtype = dtype
         self._backend = backend
 
     def __call__(self, question: str, history: list[Step], candidate: Step,
@@ -81,7 +83,7 @@ class GemmaVerifier:
             {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
         ]
         if self._backend is None:
-            self._backend = _GemmaBackend(self.name, self.revision)
+            self._backend = _GemmaBackend(self.name, self.revision, self.dtype)
         result = self._backend.complete(messages, max_new_tokens=MAX_NEW_TOKENS)
         verdict = parse_verdict(result.text)
         return GemmaVerdict(verdict.status, verdict.feedback, result.input_tokens, result.output_tokens,
@@ -89,13 +91,13 @@ class GemmaVerifier:
 
 
 class _GemmaBackend:
-    def __init__(self, model: str, revision: str | None):
+    def __init__(self, model: str, revision: str | None, dtype: str):
         import torch
         from transformers import AutoProcessor, Gemma4ForConditionalGeneration
 
         self.torch = torch
         self.model = Gemma4ForConditionalGeneration.from_pretrained(
-            model, revision=revision, dtype="auto", device_map="auto")
+            model, revision=revision, dtype=dtype, device_map="auto")
         self.model.eval()
         self.revision = getattr(self.model.config, "_commit_hash", None) or revision
         self.processor = AutoProcessor.from_pretrained(model, revision=self.revision)
