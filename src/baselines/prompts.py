@@ -202,15 +202,20 @@ def parse_query(text: str) -> str:
     return re.sub(r"^Query\s*:\s*", "", line, flags=re.IGNORECASE).strip().strip('"')
 
 
-_NON_ANSWER = re.compile(
-    r"^(not (found|mentioned|stated|specified|given|provided)|unknown|none|n/?a|no (answer|information)|"
+# Phrases that say no answer was found. Short words ("unknown", "none", "n/a") count only as the whole
+# answer, so titles like "Unknown Pleasures" or names like "Natalie" are not mistaken for them
+# (a prefix match without word boundaries rejected real steps in Turing job 80194).
+_NON_ANSWER_PHRASE = re.compile(
+    r"^(not (found|mentioned|stated|specified|given|provided)|no (answer|information)|"
     r"not enough information|insufficient (information|evidence)|cannot be determined|"
-    r"(the )?(passages|context) do(es)? not)", re.IGNORECASE)
+    r"(the )?(passages|context) do(es)? not)\b", re.IGNORECASE)
+_NON_ANSWER_WORD = re.compile(r"^(unknown|none|n/?a)[.!]?$", re.IGNORECASE)
 
 
 def is_non_answer(answer: str) -> bool:
     """True for answers that say the model could not find one (counted as abstentions)."""
-    return bool(_NON_ANSWER.match(answer.strip()))
+    a = answer.strip()
+    return bool(_NON_ANSWER_PHRASE.match(a) or _NON_ANSWER_WORD.match(a))
 
 
 def first_sentence(text: str) -> str:
