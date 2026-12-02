@@ -54,6 +54,12 @@ def test_parsers():
     assert P.parse_ircot("So the answer is") == ("", None)
     assert P.is_non_answer("Not found in the passages") and P.is_non_answer("not enough information")
     assert not P.is_non_answer("Nottingham") and not P.is_non_answer("no")
+    # Prefix matches without a word boundary wrongly rejected real steps (Turing job 80194).
+    for real in ("Natalie Wood played Susan Walker.", "Naples", "Nonetheless, it was 1901.", "N/A-class",
+                 "Unknown Pleasures", "None of the Above (film)"):
+        assert not P.is_non_answer(real), real
+    for empty in ("N/A", "n/a.", "none", "None.", "unknown", "Not found in the passages."):
+        assert P.is_non_answer(empty), empty
     # Format slips seen from qwen3 on Turing (job 80031): no "Action:" prefix, or "Search: q".
     assert P.parse_react("Finish[The drone]") == ("", "finish", "The drone")
     assert P.parse_react("Thought: done\nFinish[car]") == ("done", "finish", "car")
