@@ -20,7 +20,7 @@ import pytest
 
 from retrieval.bm25 import BM25Index
 from retrieval.build import DEFAULTS, build_one
-from retrieval.prepare import _parse_meqa_step, _split_answers, chunk_words
+from retrieval.prepare import _parse_meqa_step, _split_answers, chunk_words, parse_mpr_answer
 from retrieval.retriever import Retriever
 from retrieval.text import tokenize
 
@@ -107,6 +107,87 @@ def test_meqa_parsing():
     assert ch[-1][1].split()[-1] == "249"
 
 
+def test_mpr_answer_parsing():
+    # Every answer format seen in the MPR release.
+    assert parse_mpr_answer("0.15 (kg)") == {"value": 0.15, "unit": "kg", "type": "number"}
+    assert parse_mpr_answer("2") == {"value": 2.0, "unit": None, "type": "number"}
+    assert parse_mpr_answer("2023-09-30")["type"] == "date"
+    assert parse_mpr_answer("5 kg (kg)")["unit"] == "kg"
+    assert parse_mpr_answer("1/4000 (seconds)")["value"] == 1 / 4000
+    assert parse_mpr_answer("3_000_000 (USD)")["value"] == 3_000_000
+    assert parse_mpr_answer("12 unit") == {"value": 12.0, "unit": "unit", "type": "number"}
+    # A broken answer from the release must not be read as the number 100.
+    assert parse_mpr_answer("100-25600")["type"] == "text"
+
+
+# A tiny made-up MPR user. MG000004 repeats MG000000, and one question has no text.
+MPR_TOY = {
+    "message": {
+        "MG000000": "Karen contributes the SparkleWhirl Carousel toy.",
+        "MG000002": "The weight of the SparkleWhirl Carousel toy is 1 kg.",
+        "MG000004": "Karen contributes the SparkleWhirl Carousel toy.",
+        "MG000006": "Bob works at Orion Labs.",
+    },
+    "qa": {
+        "3": {
+            "RC000000#03": {"question": "Karen gives a toy. What does it weigh minus 0.85 kg?",
+                            "answer": "0.15 (kg)", "message": ["MG000004", "MG000002"], "fold_tag": 0},
+            "RC000001#03": {"question": None, "answer": "2", "message": ["MG000006"], "fold_tag": 1},
+        },
+        "2": {
+            "RC000000#02": {"question": "Where does Bob work?", "answer": "2023-01-01",
+                            "message": ["MG000006"], "fold_tag": 1},
+        },
+    },
+}
+
+
+@pytest.fixture(scope="module")
+def mpr_root(tmp_path_factory):
+    from retrieval.prepare import prepare_mpr
+    raw = tmp_path_factory.mktemp("mpr_raw") / "question_answer_7.json"
+    raw.write_text(json.dumps(MPR_TOY))
+    root = tmp_path_factory.mktemp("mpr_idx")
+    p, q, s = prepare_mpr(raw, 7)
+    build_one("mpr_u7", p, q, s, root / "mpr_u7", {}, DEFAULTS)
+    return root, p, q, s
+
+
+def test_mpr_prepare(mpr_root):
+    root, passages, questions, stats = mpr_root
+    # The repeated sentence is kept once, and the ids carry the user number.
+    assert [p["doc_id"] for p in passages] == ["mpr:u7:MG000000", "mpr:u7:MG000002", "mpr:u7:MG000006"]
+    assert passages[0]["meta"]["duplicate_message_ids"] == ["MG000004"]
+    # The empty question is dropped and reported.
+    assert stats["skipped_empty_questions"] == ["mpr:u7:RC000001#03"]
+    q = next(q for q in questions if q["qid"] == "mpr:u7:RC000000#03")
+    # Gold evidence that pointed at the dropped duplicate now points at the kept sentence.
+    assert q["gold_doc_ids"] == ["mpr:u7:MG000000", "mpr:u7:MG000002"]
+    assert q["split"] == "dev" and q["corpus"] == "mpr_u7" and q["n_hops"] == 3
+    assert q["answer_value"] == 0.15 and q["answer_unit"] == "kg"
+
+
+def test_mpr_loading_and_recall(mpr_root):
+    from retrieval import load_questions, retriever_for
+    from retrieval.evaluate import evidence_recall
+    root = mpr_root[0]
+    # The gold-free view hides answers, evidence and the hop count, but filters still work.
+    plain = load_questions("mpr", root, n_hops=[3])
+    assert [q["qid"] for q in plain] == ["mpr:u7:RC000000#03"]
+    assert not any(k in plain[0] for k in ("answer", "answer_value", "gold_doc_ids", "n_hops",
+                                           "gold_evidence_text"))
+    assert load_questions("mpr", root, users=[0]) == []
+    # retriever_for opens this user's index, and the right toy comes back first.
+    r = retriever_for(plain[0], root)
+    hits = r.retrieve("What toy does Karen contribute?", top_k=1)
+    assert r.dataset == "mpr_u7" and hits[0]["passage_id"] == "mpr:u7:MG000000"
+    assert hits[0]["document_id"] == "mpr:u7:MG000000"
+    # One of the two gold sentences was found, so recall is one half.
+    gold = load_questions("mpr", root, n_hops=[3], with_gold=True)[0]
+    assert evidence_recall([h["passage_id"] for h in hits], gold) == 0.5
+    assert evidence_recall([], {"gold_doc_ids": []}) is None
+
+
 # ---------- Tests on the real indexes. Skipped unless RETRIEVAL_INDEX_ROOT is set. ----------
 ROOT = os.environ.get("RETRIEVAL_INDEX_ROOT")
 needs_index = pytest.mark.skipif(not ROOT, reason="set RETRIEVAL_INDEX_ROOT to a built index root")
@@ -145,3 +226,30 @@ def test_gold_free_question_view(ds):
     assert len(plain) == len(gold)
     assert not any(k in plain[0] for k in ("answer", "answers", "hops", "gold_doc_ids"))
     assert "answer" in gold[0] and "question" in plain[0]
+
+
+needs_mpr = pytest.mark.skipif(not ROOT or not (Path(ROOT or ".") / "mpr_u0").exists(),
+                               reason="set RETRIEVAL_INDEX_ROOT to an index root with MPR built")
+
+
+@needs_mpr
+def test_mpr_index_integrity():
+    # Kept passages plus merged duplicates must add up to every statement in the user file.
+    r = Retriever(Path(ROOT) / "mpr_u0")
+    st = r.manifest["stats"]
+    assert len(r.passages) == r.bm25.n_docs == st["n_passages"]
+    assert st["n_passages"] + st["n_duplicate_statements_merged"] == st["n_statements"]
+    assert st["evidence_ids_not_in_corpus"] == 0
+    qs = [json.loads(l) for l in open(Path(ROOT) / "mpr_u0" / "questions.jsonl")]
+    assert len({q["qid"] for q in qs}) == len(qs)
+    assert all(set(q["gold_doc_ids"]) <= set(r.doc_ids) for q in qs)
+
+
+@needs_mpr
+def test_mpr_known_question():
+    # The first 3-hop question of user 0. Its two evidence sentences, searched one at a time
+    # with the right words, must each come back first.
+    r = Retriever(Path(ROOT) / "mpr_u0")
+    assert r.retrieve("Karen contributes toy", top_k=1)[0]["text"] == \
+        "Karen contributes the SparkleWhirl Carousel toy."
+    assert "1 kg" in r.retrieve("weight of the SparkleWhirl Carousel toy", top_k=1)[0]["text"]
