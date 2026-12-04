@@ -1,5 +1,8 @@
 """This file cleans up the raw datasets before we build the index.
 
+It handles three datasets. MoreHopQA and MEQA are used for the pilot.
+MPR is used for the main experiments, with one index per MPR user.
+
 For each dataset it makes two things.
 passages.jsonl is the corpus we search. Each line is one passage.
 questions.jsonl is every question in one shared format, with its gold answers kept for evaluation.
@@ -222,6 +225,136 @@ def prepare_meqa(meqa_dir: Path, chunk_size: int = 100, chunk_stride: int = 50) 
         "reused_example_ids": sum(1 for v in seen_ids.values() if v > 1),
     }
     return passages, questions, stats
+
+
+# ================================= MPR =================================
+
+# MPR comes with a fold_tag (0, 1 or 2) on every question, split evenly.
+# We use fold 0 to tune prompts and fold 1 for the final numbers.
+# Fold 2 is kept aside as a spare, in case we need a second test set later.
+MPR_FOLD_TO_SPLIT = {0: "dev", 1: "test", 2: "spare"}
+
+# "50000 (USD)", "0.15 (kg)", "5 kg (kg)", "12 unit", "1/4000 (seconds)" all start with a number.
+_MPR_NUM_RE = re.compile(r"^\s*(-?[\d,_]*\.?\d+(?:/\d+)?)\s*(.*?)\s*$")
+_MPR_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def parse_mpr_answer(ans: str) -> dict:
+    """Turn an MPR answer string into a value, a unit and a type.
+
+    "0.15 (kg)" gives value 0.15, unit "kg", type "number".
+    "2023-09-30" gives the same string as value, no unit, type "date".
+    Anything else, such as the broken "100-25600", keeps the raw string with type "text".
+    The unit is copied as written ("Year", "years", "square feet"). We do not convert units.
+    """
+    a = (ans or "").strip()
+    if _MPR_DATE_RE.match(a):
+        return {"value": a, "unit": None, "type": "date"}
+    m = _MPR_NUM_RE.match(a)
+    if m:
+        num, rest = m.group(1).replace(",", "").replace("_", ""), m.group(2)
+        try:
+            if "/" in num:
+                top, bottom = num.split("/")
+                value = float(top) / float(bottom)
+            else:
+                value = float(num)
+        except (ValueError, ZeroDivisionError):
+            value = None
+        # Anything after the number that is not a unit, like the "-25600" in "100-25600", means we
+        # cannot trust the parse.
+        if value is not None and not rest.startswith(("-", "/", ":")):
+            # The unit is in brackets if there are brackets, otherwise it is the words after the number.
+            unit = rest[rest.find("(") + 1:rest.rfind(")")].strip() if "(" in rest and rest.endswith(")") else rest
+            return {"value": value, "unit": unit or None, "type": "number"}
+    return {"value": a, "unit": None, "type": "text"}
+
+
+def prepare_mpr(path: Path, user: int) -> tuple[list[dict], list[dict], dict]:
+    """Make the corpus and questions for one MPR user file (question_answer_<user>.json).
+
+    Each user has their own private statements, so each user gets their own index.
+    The dataset name of the index is "mpr_u<user>".
+    """
+    data = json.loads(Path(path).read_text())
+    corpus = f"mpr_u{user}"
+    prefix = f"mpr:u{user}:"
+
+    # Each statement is one passage. About 1% of statements appear twice with different ids.
+    # We keep only the first id and remember the others, so the same sentence never takes two
+    # places in the top 5. Gold evidence that points at a dropped id is moved to the kept one.
+    passages: dict[str, dict] = {}
+    text_to_pid: dict[str, str] = {}
+    msg_to_pid: dict[str, str] = {}
+    for mid in sorted(data["message"]):
+        text = data["message"][mid].strip()
+        if text in text_to_pid:
+            pid = text_to_pid[text]
+            passages[pid]["meta"]["duplicate_message_ids"].append(mid)
+        else:
+            pid = prefix + mid
+            text_to_pid[text] = pid
+            passages[pid] = {"doc_id": pid, "title": "", "text": text, "source": "mpr",
+                             "meta": {"user": user, "message_id": mid, "duplicate_message_ids": []}}
+        msg_to_pid[mid] = pid
+
+    questions, skipped, missing_refs = [], [], 0
+    for hop in sorted(data["qa"], key=int):
+        for rc_id, ex in data["qa"][hop].items():
+            qid = prefix + rc_id
+            # One question in the release (user 8, RC000037#04) has no question text. We drop it.
+            if not (ex.get("question") or "").strip():
+                skipped.append(qid)
+                continue
+            gold = []
+            for mid in ex["message"]:
+                if mid in msg_to_pid:
+                    if msg_to_pid[mid] not in gold:
+                        gold.append(msg_to_pid[mid])
+                else:
+                    missing_refs += 1
+            parsed = parse_mpr_answer(ex["answer"])
+            questions.append({
+                # Careful: the qid ends with the hop count ("#03"). Do not put it in a prompt.
+                "qid": qid,
+                "dataset": "mpr",
+                # Which index to search. retriever_for() reads this field.
+                "corpus": corpus,
+                "user": user,
+                "split": MPR_FOLD_TO_SPLIT[int(ex["fold_tag"])],
+                "fold_tag": int(ex["fold_tag"]),
+                # MPR has no rewritten copies of one question (unlike MoreHopQA), so each question is its own group.
+                "group_id": qid,
+                "question": ex["question"].strip(),
+                "answer": ex["answer"],
+                "answers": [ex["answer"]],
+                "answer_value": parsed["value"],
+                "answer_unit": parsed["unit"],
+                "answer_type": parsed["type"],
+                # The number of reasoning steps. It is gold, because it tells the model how many
+                # steps to take. Many steps are arithmetic, so it is often more than the evidence count.
+                "n_hops": int(hop),
+                # MPR does not release the intermediate answers, so there are no per-hop entries.
+                "hops": [],
+                "gold_doc_ids": gold,
+                "gold_evidence_text": [passages[p]["text"] for p in gold],
+                "flags": [] if parsed["type"] != "text" else ["answer_unparsed"],
+            })
+
+    n_dupes = sum(len(p["meta"]["duplicate_message_ids"]) for p in passages.values())
+    stats = {
+        "user": user,
+        "n_statements": len(data["message"]),
+        "n_passages": len(passages),
+        "n_duplicate_statements_merged": n_dupes,
+        "n_questions": len(questions),
+        "skipped_empty_questions": skipped,
+        "evidence_ids_not_in_corpus": missing_refs,
+        "per_hop": _count(q["n_hops"] for q in questions),
+        "per_split": _count(q["split"] for q in questions),
+        "answer_types": _count(q["answer_type"] for q in questions),
+    }
+    return list(passages.values()), questions, stats
 
 
 # ============================ small helpers ============================

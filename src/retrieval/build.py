@@ -1,4 +1,4 @@
-"""This file builds the search indexes for both datasets with one command.
+"""This file builds the search indexes for all datasets with one command.
 
 It runs prepare.py to clean the data, then bm25.py to build the index,
 and writes everything into one folder per dataset.
@@ -14,6 +14,13 @@ Run it like this (from the repo root):
         --out       /path/to/indexes
 
 You can give only --morehopqa or only --meqa-dir to build just one dataset.
+
+For MPR, point --mpr-dir at the unzipped folder with question_answer_0.json to question_answer_11.json:
+
+    PYTHONPATH=src python -m retrieval.build --mpr-dir /path/to/mpr --out /path/to/indexes
+
+This builds one index per user, in folders mpr_u0 to mpr_u11.
+--mpr-users is optional, for example --mpr-users 0 1 2 builds only those users.
 """
 from __future__ import annotations
 
@@ -24,7 +31,7 @@ import json
 from pathlib import Path
 
 from .bm25 import BM25Index
-from .prepare import prepare_meqa, prepare_morehopqa, write_jsonl
+from .prepare import prepare_meqa, prepare_morehopqa, prepare_mpr, write_jsonl
 from .text import TOKENIZER_VERSION, tokenize
 
 # Default settings. Every one of them can be changed from the command line.
@@ -80,6 +87,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--morehopqa", type=Path, help="morehopqa_final.json (human-verified, 1118 q)")
     ap.add_argument("--meqa-dir", type=Path, help="folder with collected_{train,dev,test}.json")
+    ap.add_argument("--mpr-dir", type=Path, help="folder with question_answer_<user>.json files")
+    # Optional. Without it, every user file found in --mpr-dir is built. Each takes a few seconds.
+    ap.add_argument("--mpr-users", type=int, nargs="+", default=None)
     ap.add_argument("--out", type=Path, required=True)
     # The options below are only for experiments. Leave them alone for the main runs.
     ap.add_argument("--k1", type=float, default=DEFAULTS["k1"])
@@ -90,8 +100,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     cfg = dict(k1=a.k1, b=a.b, remove_stopwords=not a.keep_stopwords,
                meqa_chunk_size=a.meqa_chunk_size, meqa_chunk_stride=a.meqa_chunk_stride)
-    if not (a.morehopqa or a.meqa_dir):
-        ap.error("give --morehopqa and/or --meqa-dir")
+    if not (a.morehopqa or a.meqa_dir or a.mpr_dir):
+        ap.error("give --morehopqa, --meqa-dir and/or --mpr-dir")
 
     if a.morehopqa:
         p, q, s = prepare_morehopqa(a.morehopqa)
@@ -104,6 +114,17 @@ def main(argv=None):
         m = build_one("meqa", p, q, s, a.out / "meqa", srcs, cfg)
         print(f"[meqa] {m['n_passages']} passages from {s['n_articles']} articles, {len(q)} questions, "
               f"version {m['index_version']}")
+    if a.mpr_dir:
+        found = sorted(int(f.stem.rsplit("_", 1)[1]) for f in a.mpr_dir.glob("question_answer_*.json"))
+        users = found if a.mpr_users is None else a.mpr_users
+        if not users:
+            ap.error(f"no question_answer_<user>.json files in {a.mpr_dir}")
+        for u in users:
+            f = a.mpr_dir / f"question_answer_{u}.json"
+            p, q, s = prepare_mpr(f, u)
+            m = build_one(f"mpr_u{u}", p, q, s, a.out / f"mpr_u{u}", {f.name: _sha256(f)}, cfg)
+            print(f"[mpr_u{u}] {m['n_passages']} passages ({s['n_duplicate_statements_merged']} duplicates merged), "
+                  f"{len(q)} questions, version {m['index_version']}")
 
 
 if __name__ == "__main__":
