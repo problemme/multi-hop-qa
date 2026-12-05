@@ -12,7 +12,10 @@ import re
 from .types import Passage, Step
 
 ANSWER_RULES = ("The final answer must be short: an entity, a number, a date, a word, or yes/no. "
-                "If the answer appears in the passages, copy its exact words. Do not explain it.")
+                "If the answer appears in the passages, copy its exact words. Do not explain it. "
+                "Write a full date as YYYY-MM-DD, and a date with a time as YYYY-MM-DD HH:MM (24-hour). "
+                "Write numbers as plain digits without thousands separators. For a calculation, "
+                "give only the result, not the working.")
 
 # MEQA-style questions chain events ("what was seized after the raid?"). Without this rule the model
 # answered about the most salient event instead of the one the question points to (Turing job 80035).
@@ -231,3 +234,51 @@ def clean_answer(text: str) -> str:
     if ans.endswith(".") and not re.search(r"\b[A-Z]\.$", ans):
         ans = ans[:-1]
     return ans.strip().strip('"').strip()
+
+
+# ---------------------------------------------------------------- answer format
+
+_MONTHS = {m: i for i, m in enumerate(["january", "february", "march", "april", "may", "june", "july",
+                                         "august", "september", "october", "november", "december"], 1)}
+_MONTH = r"(january|february|march|april|may|june|july|august|september|october|november|december)"
+_TIME = r"(?:,?\s*(?:at\s+)?(\d{1,2}):(\d{2})\s*([ap]\.?m\.?)?)?"
+_DATE_DMY = re.compile(rf"^(\d{{1,2}})(?:st|nd|rd|th)?\s+{_MONTH},?\s+(\d{{4}}){_TIME}$", re.IGNORECASE)
+_DATE_MDY = re.compile(rf"^{_MONTH}\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}}){_TIME}$", re.IGNORECASE)
+_RESULT = re.compile(r"^[^=]*[\d)]\s*[-+*/x×^()\d\s.]*=\s*([^=]+)$")
+_THOUSANDS = re.compile(r"^-?\d{1,3}(,\d{3})+(\.\d+)?$")
+
+
+def _iso(day: str, month: str, year: str, hour: str | None, minute: str | None, ampm: str | None) -> str:
+    out = f"{int(year):04d}-{_MONTHS[month.lower()]:02d}-{int(day):02d}"
+    if hour is None:
+        return out
+    h = int(hour)
+    if ampm:
+        h = h % 12 + (12 if ampm.lower().startswith("p") else 0)
+    return f"{out} {h:02d}:{minute}"
+
+
+def normalize_answer(answer: str) -> str:
+    """Put a final answer into the canonical form the datasets use.
+
+    MoreHopQA golds are ISO dates (1867-01-03, 2023-09-02 16:32) and plain digits (43064, 1100111),
+    but the model often wrote "January 3, 1867", "42,636", "3+1+8 = 12" or "01100111", which scored
+    as wrong in the Qwen3.8 pilot (13 of 50 IRCoT answers). Only whole-answer patterns are rewritten,
+    so free-text answers (MEQA spans such as "suspect in August 17") are left alone.
+    """
+    a = answer.strip()
+    m = _RESULT.match(a)  # "3+1+1+8 = 13" -> "13"
+    if m:
+        a = m.group(1).strip()
+    m = _DATE_DMY.match(a)
+    if m:
+        return _iso(m[1], m[2], m[3], m[4], m[5], m[6])
+    m = _DATE_MDY.match(a)
+    if m:
+        return _iso(m[2], m[1], m[3], m[4], m[5], m[6])
+    if _THOUSANDS.match(a):
+        return a.replace(",", "")
+    if re.fullmatch(r"0+\d+", a):  # leading zeros, e.g. an 8-bit "01100111" for gold "1100111"
+        return a.lstrip("0")
+    return a
+

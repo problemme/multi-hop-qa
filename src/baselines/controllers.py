@@ -132,6 +132,10 @@ class Controller:
             # "Not found in the passages", "unknown", ... : the model gave up, so record an abstention.
             ep.note(type="non_answer", output=answer)
             return self._abstain(ep, f"{reason}_non_answer")
+        normalized = P.normalize_answer(answer)
+        if normalized != answer:
+            ep.note(type="normalize_answer", raw=answer, normalized=normalized)
+            answer = normalized
         ep.run.final_answer = answer
         ep.run.abstained = not answer
         ep.run.stop_reason = reason if answer else f"{reason}_empty"

@@ -62,7 +62,8 @@ changes), `config`. Extras:
   `{"type": "llm", "purpose": "step|propose|answer|final|rewrite", "output", "input_tokens", "output_tokens"}`,
   `{"type": "retrieve", "query", "passage_ids", "scores"}`,
   `{"type": "verdict", "candidate", "status", "feedback"}`,
-  `{"type": "repair", "attempt", "query"}`, `{"type": "parse_error", "detail"}`.
+  `{"type": "repair", "attempt", "query"}`, `{"type": "parse_error", "detail"}`,
+  `{"type": "normalize_answer", "raw", "normalized"}`.
   Rejected candidates appear only here, never in `steps`.
 - `seconds`: wall time for the question.
 
@@ -94,7 +95,15 @@ step and it is verified once more (`max_repairs_per_hop` = 1). Still unsupported
 (they are not steps); in IRCoT a repair may also end the run if the model concludes.
 
 Prompts (`prompts.py`) use one hand-written example ("Night Harbor", invented), not dataset questions.
-Qwen's thinking mode is off (`enable_thinking=False`) and any `<think>` block is stripped.
+Qwen's thinking mode is off (`enable_thinking=False`) and any `<think>` block is stripped. With
+`--backend ollama`, `think: false` is sent to models that report the thinking capability (e.g.
+`qwen3.8:27b-q8_0`, which otherwise thinks at "medium" by default).
+
+Answer format. MoreHopQA golds are ISO dates (`1867-01-03`, `2023-09-02 16:32`) and plain digits, so
+the answer rules ask for YYYY-MM-DD, plain digits without thousands separators, and only the result of
+a calculation. `normalize_answer` then rewrites whole-answer dates ("January 3, 1867"), numbers with
+commas, `... = 27` and leading zeros (`01100111`) into that form, and logs the original in the trace.
+Free-text answers (all of MEQA so far) are left alone.
 
 ## 4. Tests
 
@@ -146,3 +155,20 @@ and ReAct shows the passages after a "not found" hop and stops after two misses 
 Lenient: MEQA ReAct 6 -> 9/20 (abstentions 8 -> 4), MEQA IRCoT 7 -> 8/20, MoreHopQA ReAct 6 -> 7/10,
 MoreHopQA IRCoT 8/10 unchanged. Answers got longer ("on the airport road, close to ..."), probably from
 the "copy the exact words" rule; tightening it is the next step. Samples this small are noisy.
+
+## 7. Qwen3.8 pilot (2026-12-04, `qwen3.8:27b-q8_0` via Ollama, thinking off, Gemma FP16 verifier)
+
+50 pilot questions per dataset (seed 42), scored with `evaluation.evaluate`; EM %, abstained % in brackets.
+"Before" is the same pilot (jobs 80207-80210) without the answer-format fix; "after" is jobs 80288-80291.
+
+| | IRCoT | IRCoT + verify | ReAct | ReAct + verify |
+|---|---|---|---|---|
+| MoreHopQA, before | 26 (0) | 22 (28) | 38 (0) | 10 (50) |
+| MoreHopQA, after | 52 (0) | 34 (30) | 62 (0) | 28 (52) |
+| MEQA, after | 22 (0) | 22 (0) | 16 (26) | 10 (54) |
+
+Before the fix, 13 of 50 IRCoT answers on MoreHopQA were right but in another format ("January 3, 1867",
+"42,636", "3+1+8 = 12", "01100111"). After it, the model mostly follows the rules itself (the normaliser
+changed 3 of 50 answers). Verification still lowers MoreHopQA EM (-18 IRCoT, -34 ReAct, both p < 0.001);
+see issue #8.
+
