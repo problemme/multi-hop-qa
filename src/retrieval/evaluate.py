@@ -13,6 +13,13 @@ MEQA does not say which passage holds the answer, so we use two rougher numbers.
 article_hit asks whether any result comes from the right article.
 answer_in_topk asks whether the gold answer words appear in the results.
 Questions with an empty answer are skipped for answer_in_topk.
+
+For MPR we know which statements are the evidence, so we report evidence_recall
+with the whole question as the query, separately for each hop count.
+MPR has no sub-questions, so there is no hop_recall.
+
+evidence_recall() is also meant for the evaluation code. Give it every passage a method
+retrieved while answering one question, and it says how much of the gold evidence was found.
 """
 from __future__ import annotations
 
@@ -68,6 +75,40 @@ def eval_meqa(r, ks, split=None):
     return out
 
 
+def evidence_recall(retrieved_passage_ids, question: dict) -> float | None:
+    """Share of this question's gold passages that appear among the retrieved ones.
+
+    retrieved_passage_ids can be every passage_id retrieved during one run, from all steps together.
+    The question must be loaded with with_gold=True.
+    Returns None when the question has no gold passages, so it can be left out of averages.
+    Works for MPR and MoreHopQA. MEQA has no gold passages, so it always gives None.
+    """
+    gold = set(question.get("gold_doc_ids") or [])
+    if not gold:
+        return None
+    return len(gold & set(retrieved_passage_ids)) / len(gold)
+
+
+def eval_mpr(r, ks, split=None):
+    """Evidence recall for one MPR user at each k in ks, with the whole question as the query.
+
+    This is what a method that searches only once would get. Results are split by hop count,
+    because recall drops a lot after 2 hops.
+    """
+    qs = [q for q in _questions(r) if split is None or q["split"] == split]
+    out = {}
+    for k in ks:
+        by_hop = defaultdict(list)
+        for q in qs:
+            got = [x["passage_id"] for x in r.retrieve(q["question"], k)]
+            by_hop[q["n_hops"]].append(evidence_recall(got, q))
+        out[k] = {str(h): {"evidence_recall": _mean(v), "n_questions": len(v)}
+                  for h, v in sorted(by_hop.items())}
+        out[k]["all"] = {"evidence_recall": _mean(x for v in by_hop.values() for x in v),
+                         "n_questions": sum(len(v) for v in by_hop.values())}
+    return out
+
+
 def leakage_report(questions, assignment=None):
     """Check that no group of related questions is split across train/dev/test.
 
@@ -99,7 +140,9 @@ def main(argv=None):
     ap.add_argument("--split", default=None, help="only evaluate questions of this split")
     a = ap.parse_args(argv)
     report = {}
-    for ds, fn in [("morehopqa", eval_morehopqa), ("meqa", eval_meqa)]:
+    # Every built MPR user index is evaluated on its own.
+    mpr = sorted((d.name for d in a.index_root.glob("mpr_u*")), key=lambda n: int(n[5:]))
+    for ds, fn in [("morehopqa", eval_morehopqa), ("meqa", eval_meqa)] + [(n, eval_mpr) for n in mpr]:
         if not (a.index_root / ds / "manifest.json").exists():
             continue
         r = load_retriever(ds, a.index_root)

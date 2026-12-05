@@ -1,8 +1,8 @@
 # Retrieval module (`src/retrieval`)
 
 Owner: Zhenghao Zhang. BM25 retrieval over the source passages of human-verified
-MoreHopQA and MEQA, plus the normalised question files every other module reads.
-CPU only; no GPU needed.
+MoreHopQA and MEQA (pilot) and MPR (main experiments, one index per user), plus the normalised
+question files every other module reads. CPU only; no GPU needed. MPR is described in §7.
 
 ## 1. Build (once, then share the output folder)
 
@@ -127,3 +127,81 @@ article only about half the time. Event questions are abstract and the 213 artic
 7. **Counts.** MEQA files = official GitHub release (identical SHA-256), 2,099 questions
    (1,629 / 182 / 288). The repo README says 2,093 and the paper abstract 2,243; report the 2,099 we use.
    `morehopqa_final_150samples.json` is a subset of the 1118 questions and is not used.
+
+## 7. MPR (main experiments)
+
+MPR (Zhang et al., KDD 2026, arXiv 2508.13250, CC BY 4.0; data: the Google Drive link in
+github.com/nuster1128/MPR) has 12 fictional users. Each user file `question_answer_<u>.json` holds
+that user's ~13,100 short personal statements (`message`) and 2,700 questions (`qa`, 300 for each
+hop count 2–10). Each question has `question`, `answer`, `message` (evidence statement ids) and
+`fold_tag` (0/1/2). The facts are invented, so the generator cannot know them in advance.
+
+### 7.1 Build and use
+
+```bash
+PYTHONPATH=src python -m retrieval.build --mpr-dir /content/drive/MyDrive/557_final/mpr \
+    --out /content/drive/MyDrive/557_final/indexes          # all 12 users, a few seconds
+```
+
+```python
+from retrieval import load_questions, retriever_for
+ROOT = "/content/drive/MyDrive/557_final/indexes"
+qs = load_questions("mpr", ROOT, split="dev", users=[0, 1, 2], n_hops=[3, 4, 5])   # gold-free
+for q in qs:
+    r = retriever_for(q, ROOT)          # opens indexes/mpr_u<user>; cached after the first call
+    r.reset_counters()
+    hits = r.retrieve(q["question"], top_k=5, tag=q["qid"])
+```
+
+Each user is a separate index (`mpr_u0` … `mpr_u11`), because the paper gives each user only their
+own statements, users reuse the same ids (`MG000000`…) and similar sentences ("Alice is a colleague
+of Bob.") with different meanings, and mixing users would change BM25's term statistics.
+`retriever_for(q, ROOT)` also works for MoreHopQA and MEQA questions, so controllers can always use it.
+Record `r.version` per user index with each run.
+
+### 7.2 What `prepare_mpr` does
+
+| item | choice |
+|---|---|
+| passage | one statement; `passage_id` = `document_id` = `mpr:u<user>:<MG id>`; title empty |
+| duplicates | 85–175 statements per user repeat another statement's exact text under a new id. Only the first id is kept; the others are in `meta.duplicate_message_ids`, and gold evidence is remapped to the kept id |
+| empty question | user 8 `RC000037#04` has no question text and is dropped (listed in the manifest stats) |
+| split | `fold_tag` 0 → `dev`, 1 → `test`, 2 → `spare` (900 / 900 / 900 per user) |
+| answers | `answer` is kept as released (e.g. `0.15 (kg)`). `answer_value`, `answer_unit`, `answer_type` are parsed from it: `number` (23,357), `date` YYYY-MM-DD (9,036), `text` (6, all the broken `100-25600`; flagged `answer_unparsed`). Units are copied as written, not converted |
+
+`questions.jsonl` fields for MPR: `qid` (`mpr:u<user>:RC…#NN`), `dataset` = `mpr`, `corpus`
+(= index name), `user`, `split`, `fold_tag`, `group_id` (= qid), `question`, `answer`, `answers`,
+`answer_value`, `answer_unit`, `answer_type`, `n_hops`, `hops` (= `[]`), `gold_doc_ids`,
+`gold_evidence_text`, `flags`. The gold-free view also hides `answer_value`, `answer_unit`,
+`n_hops` and `gold_evidence_text`. **The qid ends with the hop count, so never put it in a prompt.**
+
+For evaluation, `retrieval.evaluate.evidence_recall(passage_ids, question)` gives the share of gold
+evidence found among all passages a method retrieved for one question (works for MoreHopQA too).
+
+### 7.3 Sanity results (whole question as the query, i.e. one-shot retrieval)
+
+Evidence recall, mean over the 12 users (per-user values stay within about ±0.04):
+
+| hops | 2 | 3 | 4 | 5 | 7 | 10 |
+|---|---|---|---|---|---|---|
+| recall@5 | 0.82 | 0.28 | 0.31 | 0.26 | 0.18 | 0.14 |
+| recall@20, hops 3/4/5 | | 0.43 | 0.56 | 0.55 | | |
+
+One search with the full question misses most evidence from 3 hops on, because questions do not name
+the bridge entity (e.g. "Karen contributes a toy": the toy's name is only in the evidence). In that
+example, searching step by step with the right words puts each evidence sentence at rank 1. `evaluate` over all 12 users takes about 8 minutes;
+use `--split dev` or build fewer users for a quick check.
+
+### 7.4 Data notes and open decisions
+
+1. **Release vs paper.** The paper says 9,000 questions per user (108,000 total) and lists reasoning
+   paths as ground truth. The release has 2,700 per user (the uniform 2–10 hop subset the paper uses in
+   its experiments) and only evidence ids, no paths or intermediate answers. The statement counts match
+   the paper exactly (157,166 total, 13,097 ± 6.3 per user). Report the released numbers.
+2. **Hops ≠ evidence count.** Many steps are arithmetic or comparisons with no statement behind them
+   (mean evidence per question: 1 for 2-hop, 2 for 3- and 4-hop, about 3.6 for 5-hop). So per-hop
+   diagnostics stay on the MoreHopQA pilot.
+3. **Which users and hops.** Suggested: users 0–2, hops 3–5, dev for prompt work, test for final
+   numbers, a fixed-seed sample per hop shared by everyone. To be agreed with evaluation.
+4. **top_k.** Statements are about 8 words, so top-5 is a short context. The paper uses top-20.
+   Suggest keeping 5 as the main setting and trying 10 on dev.
