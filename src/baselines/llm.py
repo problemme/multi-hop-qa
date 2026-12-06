@@ -94,10 +94,13 @@ class OllamaLLM:
     Greedy (temperature 0, fixed seed). num_thread must match what the server was preloaded with,
     otherwise Ollama reloads the model. The context length is set on the server
     (OLLAMA_CONTEXT_LENGTH), not per request, for the same reason.
+
+    Thinking is off by default, matching QwenLLM(enable_thinking=False). The `think` flag is sent only
+    to models that report the "thinking" capability, because Ollama rejects it for other models.
     """
 
     def __init__(self, model: str, base_url: str = "http://127.0.0.1:11434", num_thread: int | None = None,
-                 seed: int = 42, timeout: float = 300):
+                 seed: int = 42, timeout: float = 300, enable_thinking: bool = False):
         import json
         import urllib.request
         self._json, self._req = json, urllib.request
@@ -109,6 +112,8 @@ class OllamaLLM:
         info = self._post("/api/show", {"model": model})
         # The model's content digest identifies the exact weights, like a hub commit.
         self.revision = info.get("digest") or self._digest_from_tags(model) or "unknown"
+        self.can_think = "thinking" in (info.get("capabilities") or [])
+        self.enable_thinking = enable_thinking
 
     def _post(self, path: str, body: dict) -> dict:
         req = self._req.Request(self.base_url + path, data=self._json.dumps(body).encode(),
@@ -130,8 +135,11 @@ class OllamaLLM:
             options["num_thread"] = self.num_thread
         if stop:
             options["stop"] = stop
-        out = self._post("/api/chat", {"model": self.name, "messages": messages, "stream": False,
-                                       "keep_alive": -1, "options": options})
+        body = {"model": self.name, "messages": messages, "stream": False, "keep_alive": -1,
+                "options": options}
+        if self.can_think:
+            body["think"] = self.enable_thinking
+        out = self._post("/api/chat", body)
         return Completion(strip_thinking(cut_at_stop(out["message"]["content"], stop)),
                           int(out.get("prompt_eval_count", 0)), int(out.get("eval_count", 0)))
 

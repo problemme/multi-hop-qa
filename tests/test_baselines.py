@@ -214,3 +214,48 @@ def test_with_real_bm25_index(tmp_path):
     run = IRCoT(llm, r).run(Q)
     assert run.final_answer == "Martha Coolidge"
     assert "d:c" in run.steps[0].passage_ids or "d:c" in run.trace[-2]["passage_ids"]
+
+
+@pytest.mark.parametrize("capabilities,expect_think", [(["completion", "thinking"], False), (["completion"], None)])
+def test_ollama_sends_think_only_to_thinking_models(monkeypatch, capabilities, expect_think):
+    from baselines.llm import OllamaLLM
+    sent = []
+
+    def fake_post(self, path, body):
+        sent.append((path, body))
+        if path == "/api/show":
+            return {"digest": "abc", "capabilities": capabilities}
+        return {"message": {"content": "So the answer is: 4"}, "prompt_eval_count": 10, "eval_count": 3}
+
+    monkeypatch.setattr(OllamaLLM, "_post", fake_post)
+    llm = OllamaLLM("qwen3.8:27b-q8")
+    out = llm.complete([{"role": "user", "content": "q"}], max_new_tokens=8)
+    chat = sent[-1][1]
+    assert chat.get("think") == expect_think and ("think" in chat) == (expect_think is not None)
+    assert out.text == "So the answer is: 4" and llm.revision == "abc"
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("January 3, 1867", "1867-01-03"),
+    ("27 June 1945", "1945-06-27"),
+    ("9th October, 1901", "1901-10-09"),
+    ("02 September 2023, 05:32", "2023-09-02 05:32"),
+    ("September 2, 2023 at 4:32 PM", "2023-09-02 16:32"),
+    ("42,636", "42636"),
+    ("3+1+1+1+8+6+7 = 27", "27"),
+    ("01100111", "1100111"),
+    ("0", "0"),
+    ("1867-01-03", "1867-01-03"),
+    ("suspect in August 17", "suspect in August 17"),
+    ("40 rifles", "40 rifles"),
+    ("9,7", "9,7"),
+    ("Theresa May", "Theresa May"),
+])
+def test_normalize_answer(raw, expected):
+    assert P.normalize_answer(raw) == expected
+
+
+def test_finish_normalizes_and_logs_raw_answer():
+    run = IRCoT(ScriptedLLM(["So the answer is: January 3, 1867"]), FakeRetriever()).run(Q)
+    assert run.final_answer == "1867-01-03"
+    assert {"type": "normalize_answer", "raw": "January 3, 1867", "normalized": "1867-01-03"} in run.trace
