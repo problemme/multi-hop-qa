@@ -42,6 +42,24 @@ def test_evidence_scope_and_no_evidence_short_circuit():
     assert [p["passage_id"] for p in prompt["passages"]] == ["p1"]
 
 
+def test_prompt_scopes_verification_to_the_current_step():
+    """Issue #8: the question is context only, and later hops are not this step's job."""
+    backend = ScriptedLLM(['{"status":"supported","feedback":""}'])
+    verifier = GemmaVerifier(backend=backend)
+    history = [Step("Who?", "founder", "Ada founded it.", ["p0"])]
+    verifier(Q["question"], history, Step("When?", "opening", "1998", ["p1"]),
+             Retriever().retrieve("opening"))
+    system, user = backend.calls[0]
+    prompt = json.loads(user["content"])
+    assert set(prompt) == {"original_question_context_only", "accepted_history", "candidate", "passages"}
+    assert prompt["original_question_context_only"] == Q["question"]
+    assert prompt["accepted_history"] == [history[0].to_dict()]
+    instructions = system["content"]
+    assert "does not need to answer the original question" in instructions
+    assert "later hop" in instructions
+    assert "does not need to appear verbatim" in instructions
+
+
 def test_react_repairs_and_logs_verifier_cost(tmp_path):
     backend = ScriptedLLM([
         '{"status":"contradicted","feedback":"Look for the opening date."}',
