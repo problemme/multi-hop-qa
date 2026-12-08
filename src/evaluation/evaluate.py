@@ -9,6 +9,10 @@ Usage (from the repo root):
       --compare ircot_verify:ircot react_verify:react \
       --cost-config configs/cost.yaml --out outputs/eval/morehopqa_pilot
 
+MPR: pass every user's questions file, e.g. --questions .../indexes/mpr_u{0,1,2}/questions.jsonl,
+and the splits file from `evaluation.splits --dataset mpr`. Answers are compared as numbers or dates
+(metrics.mpr_match); results are also broken down by hop count.
+
 --runs takes NAME=path (or just a path; the name is then config["name"] or the file name).
 --compare takes NEW:BASELINE pairs. Comparisons use only questions present in every condition.
 
@@ -27,31 +31,34 @@ from pathlib import Path
 
 from .cost import estimate, load_assumptions
 from .failures import categorize, counts, export_review_sample, flips
-from .metrics import article_hit, evidence_recall, exact_match, f1_score, hop_scores
+from .metrics import article_hit, evidence_recall, exact_match, f1_score, hop_scores, lenient_match, mpr_match
 from .runs import load_gold, load_runs
 from .splits import ids_for
 from .stats import bootstrap_mean_ci, paired_bootstrap
 
-AGG = ["em", "f1", "abstained", "hop_accuracy", "all_hops_correct", "evidence_recall", "article_hit",
+AGG = ["em", "f1", "lenient", "abstained", "hop_accuracy", "all_hops_correct", "evidence_recall", "article_hit",
        "retrieval_calls", "n_steps", "total_tokens", "latency_seconds", "repair_count",
        "gpu_cost_usd", "token_cost_usd"]
-PAIRED = ["em", "f1", "total_tokens", "retrieval_calls", "latency_seconds", "gpu_cost_usd"]
+PAIRED = ["em", "f1", "lenient", "abstained", "total_tokens", "retrieval_calls", "latency_seconds", "gpu_cost_usd"]
 
 
-def score(run, q: dict, assumptions: dict, empty_answers: str) -> dict | None:
+def score(run, q: dict, assumptions: dict, empty_answers: str, num_rel_tol: float = 0.0) -> dict | None:
     golds = [g for g in (q.get("answers") or [q.get("answer")]) if g not in (None, "")]
     pred = None if run.abstained else run.final_answer
     if not golds:
         if empty_answers == "exclude":
             return None
-        em = f1 = float(run.abstained)          # "abstain": correct only if the system abstained
+        em = f1 = lenient = float(run.abstained)   # "abstain": correct only if the system abstained
+    elif q.get("dataset") == "mpr":
+        # Numbers and dates: token overlap means nothing here, so F1 and lenient equal EM.
+        em = f1 = lenient = mpr_match(pred, q, num_rel_tol)
     else:
-        em, f1 = exact_match(pred, golds), f1_score(pred, golds)
+        em, f1, lenient = exact_match(pred, golds), f1_score(pred, golds), lenient_match(pred, golds)
     hops = hop_scores(run.steps, q.get("hops") or [])
     r = {
         "condition": run.condition, "question_id": run.question_id, "method": run.method,
         "prediction": run.final_answer, "gold": golds, "abstained": float(run.abstained),
-        "em": em, "f1": f1, "hop_accuracy": hops["hop_accuracy"], "all_hops_correct": hops["all_hops_correct"],
+        "em": em, "f1": f1, "lenient": lenient, "hop_accuracy": hops["hop_accuracy"], "all_hops_correct": hops["all_hops_correct"],
         "evidence_recall": evidence_recall(run.passage_ids, q.get("gold_doc_ids")),
         "article_hit": article_hit(run.passage_ids, q.get("gold_article_id")),
         "retrieval_calls": run.retrieval_calls, "n_steps": len(run.steps),
@@ -59,6 +66,7 @@ def score(run, q: dict, assumptions: dict, empty_answers: str) -> dict | None:
         "total_tokens": run.input_tokens + run.output_tokens, "latency_seconds": run.latency_seconds,
         "repair_count": run.repair_count, "status": run.status, "verdicts": run.verdicts,
         "reasoning_type": q.get("reasoning_type"), "answer_type": q.get("answer_type"),
+        "n_hops": q.get("n_hops") or hops["n_hops"] or None, "user": q.get("user"),
         **estimate(run.input_tokens, run.output_tokens, run.latency_seconds, assumptions),
     }
     r["category"] = categorize(r)
@@ -92,7 +100,7 @@ def evaluate(a) -> dict:
             if run.question_id not in gold:
                 warnings.append(f"{path}: {run.question_id} not in the questions file; skipped")
                 continue
-            r = score(run, gold[run.question_id], assumptions, a.empty_answers)
+            r = score(run, gold[run.question_id], assumptions, a.empty_answers, a.num_rel_tol)
             if r is None:
                 continue
             rows.append(r)
@@ -115,12 +123,14 @@ def evaluate(a) -> dict:
 
     summary = {
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "command": " ".join(sys.argv), "questions_file": str(a.questions), "split": a.split if a.splits else None,
+        "command": " ".join(sys.argv), "questions_files": [str(p) for p in a.questions],
+        "num_rel_tol": a.num_rel_tol, "split": a.split if a.splits else None,
         "empty_answers": a.empty_answers, "n_questions": len(qs), "cost_assumptions": assumptions,
         "provenance": {c: {k: sorted(v) for k, v in p.items()} for c, p in provenance.items()},
         "conditions": {c: {m: bootstrap_mean_ci([d[q][m] for q in qs], a.n_boot, seed=a.seed) for m in AGG}
                        for c, d in sorted(by_cond.items())},
         "by_reasoning_type": _by_type(shared, "reasoning_type"),
+        "by_n_hops": _by_type(shared, "n_hops"),
         "comparisons": [], "flips": {}, "failure_counts": counts(shared), "warnings": warnings,
     }
     for pair in a.compare or []:
@@ -152,16 +162,19 @@ def evaluate(a) -> dict:
 def _by_type(rows, key):
     acc = defaultdict(lambda: defaultdict(list))
     for r in rows:
-        if r.get(key):
-            acc[r["condition"]][r[key]].append(r["em"])
-    return {c: {t: {"em": sum(v) / len(v), "n": len(v)} for t, v in sorted(d.items())} for c, d in acc.items()}
+        if r.get(key) not in (None, ""):
+            acc[r["condition"]][r[key]].append(r)
+    return {c: {t: {"em": sum(x["em"] for x in v) / len(v),
+                    "abstained": sum(x["abstained"] for x in v) / len(v), "n": len(v)}
+                for t, v in sorted(d.items())} for c, d in acc.items()}
 
 
 def _write_csv(rows, path):
-    fields = ["condition", "question_id", "method", "prediction", "gold", "abstained", "em", "f1",
+    fields = ["condition", "question_id", "method", "prediction", "gold", "abstained", "em", "f1", "lenient",
               "hop_accuracy", "all_hops_correct", "evidence_recall", "article_hit", "category", "status",
               "verdicts", "repair_count", "retrieval_calls", "n_steps", "input_tokens", "output_tokens",
-              "total_tokens", "latency_seconds", "gpu_cost_usd", "token_cost_usd", "reasoning_type", "answer_type"]
+              "total_tokens", "latency_seconds", "gpu_cost_usd", "token_cost_usd", "reasoning_type", "answer_type",
+              "n_hops", "user"]
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         w.writeheader()
@@ -180,10 +193,10 @@ def _ci(c, pct=False, d=2):
 def _markdown(s) -> str:
     L = [f"# Evaluation summary ({s['split'] or 'all'} questions, n = {s['n_questions']})", "",
          "Means with 95% bootstrap CIs. Abstentions count as incorrect.", "",
-         "## Accuracy", "", "| Condition | EM % | F1 % | Abstained % | Hop acc. % | All hops % | Evidence recall % | Article hit % |",
-         "|---|---|---|---|---|---|---|---|"]
+         "## Accuracy", "", "| Condition | EM % | F1 % | Lenient % | Abstained % | Hop acc. % | All hops % | Evidence recall % | Article hit % |",
+         "|---|---|---|---|---|---|---|---|---|"]
     for c, m in s["conditions"].items():
-        L.append(f"| {c} | {_ci(m['em'], 1)} | {_ci(m['f1'], 1)} | {_ci(m['abstained'], 1)} | "
+        L.append(f"| {c} | {_ci(m['em'], 1)} | {_ci(m['f1'], 1)} | {_ci(m['lenient'], 1)} | {_ci(m['abstained'], 1)} | "
                  f"{_ci(m['hop_accuracy'], 1)} | {_ci(m['all_hops_correct'], 1)} | "
                  f"{_ci(m['evidence_recall'], 1)} | {_ci(m['article_hit'], 1)} |")
     L += ["", "## Cost per question", "", "| Condition | Tokens | Retrieval calls | Steps | Repairs | Latency (s) | GPU cost ($) | Token cost ($) |",
@@ -196,7 +209,7 @@ def _markdown(s) -> str:
         L += ["", "## Paired differences (new minus baseline, same questions)", "",
               "| New vs baseline | Metric | Difference | 95% CI | p |", "|---|---|---|---|---|"]
         for r in s["comparisons"]:
-            k = 100 if r["metric"] in ("em", "f1") else 1
+            k = 100 if r["metric"] in ("em", "f1", "lenient", "abstained") else 1
             d = 4 if "cost" in r["metric"] else 2
             L.append(f"| {r['new']} vs {r['baseline']} | {r['metric']} | {r['diff'] * k:+.{d}f} | "
                      f"[{r['ci_low'] * k:+.{d}f}, {r['ci_high'] * k:+.{d}f}] | {r['p_value']:.3f} |")
@@ -208,6 +221,11 @@ def _markdown(s) -> str:
     if cats:
         L += ["", "## Failure categories", "", "| Condition | " + " | ".join(cats) + " |", "|---" * (len(cats) + 1) + "|"]
         L += [f"| {c} | " + " | ".join(str(v.get(k, 0)) for k in cats) + " |" for c, v in s["failure_counts"].items()]
+    if s.get("by_n_hops"):
+        L += ["", "## EM by hop count (abstained % in brackets)", ""]
+        for c, d in s["by_n_hops"].items():
+            L.append(f"- **{c}**: " + ", ".join(f"{t} hops {v['em'] * 100:.1f}% ({v['abstained'] * 100:.0f}%, n={v['n']})"
+                                                for t, v in d.items()))
     if s["by_reasoning_type"]:
         L += ["", "## EM by reasoning type", ""]
         for c, d in s["by_reasoning_type"].items():
@@ -260,7 +278,8 @@ def _plots(s, out: Path):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--questions", required=True, help="questions.jsonl (with gold) from retrieval.build")
+    ap.add_argument("--questions", required=True, nargs="+",
+                    help="questions.jsonl (with gold) from retrieval.build; MPR: one per user")
     ap.add_argument("--runs", nargs="+", required=True, help="NAME=path.jsonl, one per condition")
     ap.add_argument("--splits", help="splits JSON from evaluation.splits")
     ap.add_argument("--split", default="dev", choices=["pilot", "dev", "eval"])
@@ -268,6 +287,8 @@ def main(argv=None):
     ap.add_argument("--cost-config", default=None)
     ap.add_argument("--empty-answers", default="exclude", choices=["exclude", "abstain"],
                     help="MEQA questions with no gold answer: drop them, or count abstaining as correct")
+    ap.add_argument("--num-rel-tol", type=float, default=0.0,
+                    help="MPR numbers: also accept |pred - gold| <= tol * |gold| (default 0: exact after rounding)")
     ap.add_argument("--n-boot", type=int, default=10_000)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--review-per-category", type=int, default=10)

@@ -3,8 +3,8 @@
 Course project: IRCoT and ReAct with per-hop verification and bounded repair.
 The repository implements dataset preparation, BM25 retrieval, IRCoT/ReAct controllers,
 Gemma verification, and evaluation. MPR is the main experiment dataset; MoreHopQA and
-MEQA were used for pilot experiments. MPR retrieval support is implemented, but the
-baseline runner and split-generation CLI currently accept only MoreHopQA and MEQA.
+MEQA were used for pilot experiments. MPR retrieval, splits and scoring are implemented,
+but the baseline runner currently accepts only MoreHopQA and MEQA.
 
 ## Team
 | Owner | Module | Deliverable |

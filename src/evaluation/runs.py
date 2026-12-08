@@ -7,7 +7,8 @@ Run (one JSON object per line):
 
 Optional fields this module also reads, if the controller/verifier log them
 (proposed additions, not yet in docs/interfaces.md):
-  run: latency_seconds, repair_count, status ("ok" | "max_hops" | "error")
+  run: latency_seconds (or seconds), repair_count, status ("ok" | "max_hops" | "error");
+       without status, the baselines runner's stop_reason is used
   step: verdict ({"status": "supported" | "contradicted" | "insufficient_evidence", "feedback": ...}
         or the status string), is_repair (bool)
   input_tokens / output_tokens may be ints or per-model dicts, e.g. {"generator": 812, "verifier": 240}.
@@ -117,13 +118,31 @@ def load_runs(path, condition: str | None = None) -> tuple[list[Run], list[str]]
             output_tokens=_tok_total(row.get("output_tokens")),
             tokens_by_model={f"in_{k}": v for k, v in _tok_by_model(row.get("input_tokens")).items()}
                            | {f"out_{k}": v for k, v in _tok_by_model(row.get("output_tokens")).items()},
-            latency_seconds=row.get("latency_seconds"), repair_count=int(repairs),
-            status=str(row.get("status") or "ok"), code_commit=row.get("code_commit"),
+            latency_seconds=row.get("latency_seconds", row.get("seconds")), repair_count=int(repairs),
+            status=_status(row), code_commit=row.get("code_commit"),
             model_revisions=row.get("model_revisions"), config=cfg, raw=row,
         ))
     return runs, warnings
 
 
-def load_gold(path) -> dict[str, dict]:
-    """questions.jsonl with gold fields, keyed by qid."""
-    return {str(q["qid"]): q for q in read_jsonl(path)}
+def _status(row: dict) -> str:
+    """"ok", or why the run stopped early.
+
+    Uses `status` if the log has it, otherwise the baselines runner's `stop_reason`
+    ("answered" -> "ok"; "max_hops", "unsupported_step", "*_empty" are kept as written).
+    """
+    if row.get("status"):
+        return str(row["status"])
+    reason = str(row.get("stop_reason") or "")
+    return "ok" if reason in ("", "answered") else reason
+
+
+def load_gold(paths) -> dict[str, dict]:
+    """questions.jsonl with gold fields, keyed by qid. Several files are merged (MPR: one per user)."""
+    if isinstance(paths, (str, Path)):
+        paths = [paths]
+    out: dict[str, dict] = {}
+    for path in paths:
+        for q in read_jsonl(path):
+            out[str(q["qid"])] = q
+    return out
