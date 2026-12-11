@@ -4,6 +4,16 @@
         --index-root /content/drive/MyDrive/557_final/indexes \
         --out /content/drive/MyDrive/557_final/runs/ircot_smoke.jsonl --limit 10
 
+MPR (main experiments) uses one BM25 index per user; each question searches its own user's index:
+
+    PYTHONPATH=src python -m baselines.run --dataset mpr --users 0 1 2 --method react --verifier gemma \
+        --qids-file /content/drive/MyDrive/557_final/splits/mpr_qids/pilot.txt \
+        --index-root /content/drive/MyDrive/557_final/indexes \
+        --out /content/drive/MyDrive/557_final/runs/mpr_react_verify_pilot.jsonl
+
+The qid files come from `evaluation.splits --dataset mpr --qids-dir ...` (pilot.txt, dev.txt, eval.txt).
+Without --qids-file, --split dev|test and --hops 3 4 5 select questions directly.
+
 Re-running with the same --out skips questions already written, so an interrupted Colab run
 can resume. Every line records the code commit, model revision, index version and settings.
 
@@ -84,6 +94,14 @@ def done_qids(path: Path) -> set[str]:
         return {json.loads(line)["question_id"] for line in f if line.strip()}
 
 
+def mpr_corpora(questions: list[dict], index_root: str) -> dict[str, str]:
+    """Open every MPR user index the questions need, up front, and return {corpus: index_version}."""
+    from retrieval import retriever_for
+
+    return {q["corpus"]: retriever_for(q, index_root).version
+            for q in sorted(questions, key=lambda q: q["corpus"])}
+
+
 def run_all(controller: Controller, questions: list[dict], out: Path, extra: dict) -> dict:
     out.parent.mkdir(parents=True, exist_ok=True)
     skip = done_qids(out)
@@ -120,17 +138,20 @@ def run_all(controller: Controller, questions: list[dict], out: Path, extra: dic
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dataset", required=True, choices=["morehopqa", "meqa"])
+    ap.add_argument("--dataset", required=True, choices=["morehopqa", "meqa", "mpr"])
     ap.add_argument("--method", required=True, choices=sorted(CONTROLLERS))
     ap.add_argument("--index-root", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--config", default=str(REPO / "configs" / "pilot.yaml"))
-    ap.add_argument("--split", default=None, help="train/dev/test (MEQA only; MoreHopQA has none)")
+    ap.add_argument("--split", default=None,
+                    help="MEQA: train/dev/test; MPR: dev/test/spare; MoreHopQA has none")
+    ap.add_argument("--users", type=int, nargs="+", default=None, help="MPR: users to keep, e.g. 0 1 2")
+    ap.add_argument("--hops", type=int, nargs="+", default=None, help="MPR: hop counts to keep, e.g. 3 4 5")
     ap.add_argument("--qids-file", default=None, help="text file with one qid per line")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--scope", choices=["corpus", "article"], default=None,
                     help="retrieve from the whole corpus or the question's own passages "
-                         "(default: article for MEQA, corpus for MoreHopQA)")
+                         "(default: article for MEQA, corpus for MoreHopQA; MPR: corpus = the user's index)")
     ap.add_argument("--verifier", default=None, help="gemma (uses model and revision from --config), or module:function")
     ap.add_argument("--fake-llm", action="store_true")
     ap.add_argument("--backend", choices=["hf", "ollama"], default="hf",
@@ -141,11 +162,18 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--log-prompts", action="store_true", help="store full prompts in the trace")
     args = ap.parse_args(argv)
 
-    from retrieval import load_questions, load_retriever
+    from retrieval import load_questions, load_retriever, retriever_for
 
     cfg = load_config(args.config)
+    mpr = args.dataset == "mpr"
+    if (args.users or args.hops) and not mpr:
+        sys.exit("--users and --hops apply to MPR only")
+    if mpr and args.scope == "article":
+        sys.exit("MPR has no article scope: each question already searches only its user's index")
     scope = args.scope or ("article" if args.dataset == "meqa" else "corpus")
-    questions = load_questions(args.dataset, args.index_root, split=args.split)  # gold fields removed
+    # Gold fields (including MPR hop counts) are removed; the filters run before that.
+    questions = load_questions(args.dataset, args.index_root, split=args.split,
+                               users=args.users, n_hops=args.hops)
     if args.qids_file:
         wanted = [line.strip() for line in Path(args.qids_file).read_text().splitlines() if line.strip()]
         by_id = {q["qid"]: q for q in questions}
@@ -156,7 +184,16 @@ def main(argv: list[str] | None = None) -> None:
     if args.limit:
         questions = questions[:args.limit]
 
-    retriever = load_retriever(args.dataset, args.index_root)
+    if not questions:
+        sys.exit("no questions selected; check --index-root, --split, --users and --hops")
+
+    if mpr:
+        index_version = mpr_corpora(questions, args.index_root)  # fails now if a user index is missing
+        root = args.index_root
+        retriever = lambda q: retriever_for(q, root)  # noqa: E731
+    else:
+        retriever = load_retriever(args.dataset, args.index_root)
+        index_version = retriever.version
     if args.fake_llm:
         llm = fake_llm()
     elif args.backend == "ollama":
@@ -174,8 +211,10 @@ def main(argv: list[str] | None = None) -> None:
     controller = build_controller(args.method, llm, retriever, cfg, load_verifier(args.verifier, cfg), scope,
                                   args.log_prompts)
     extra = {"dataset": args.dataset, "split": args.split, "scope": scope,
-             "index_version": retriever.version, "generator": llm.name, "seed": cfg.get("seed"),
+             "index_version": index_version, "generator": llm.name, "seed": cfg.get("seed"),
              "verifier": args.verifier, "code_commit": code_commit()}
+    if mpr:
+        extra.update(users=args.users, hops=args.hops)
     extra["transformers_dtype"] = cfg.get("inference_dtype", "auto")
     stats = run_all(controller, questions, Path(args.out), extra)
     print(json.dumps(stats))

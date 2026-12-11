@@ -3,8 +3,8 @@
 Course project: IRCoT and ReAct with per-hop verification and bounded repair.
 The repository implements dataset preparation, BM25 retrieval, IRCoT/ReAct controllers,
 Gemma verification, and evaluation. MPR is the main experiment dataset; MoreHopQA and
-MEQA were used for pilot experiments. MPR retrieval, splits and scoring are implemented,
-but the baseline runner currently accepts only MoreHopQA and MEQA.
+MEQA were used for pilot experiments. MPR retrieval, splits, scoring and the baseline
+runner (`baselines.run --dataset mpr`) are implemented.
 
 ## Team
 | Owner | Module | Deliverable |
@@ -42,7 +42,9 @@ recorded. Do not treat this proposal as a record of completed runs.
 3. In verification conditions, Gemma checks each proposed intermediate step against
    retrieved evidence. Accept supported steps; otherwise rewrite the query,
    retrieve again, regenerate, and verify once more. A second rejection causes
-   abstention. Only accepted steps enter the reasoning history.
+   abstention. Only accepted steps enter the reasoning history. A hop that still
+   finds nothing ("Not found in the passages") after the repair is kept as a miss,
+   not an abstention, so ReAct's miss limit works the same with and without verification.
 4. Produce a final answer and save steps, retrievals, verdicts, repairs, token counts,
    timing, model revisions, index versions, and code commit.
 5. Compare IRCoT and ReAct with and without verification on the same questions.
@@ -78,8 +80,9 @@ hop count. Source statements themselves remain available through retrieval.
 
 Start integration with a 10-question smoke run, then a fixed development pilot.
 See [baseline documentation](docs/baselines.md), [verification documentation](src/verification/README.md),
-and [evaluation documentation](src/evaluation/README.md). MPR experiment execution
-and evaluation integration remain to be completed in the shared CLI workflow.
+and [evaluation documentation](src/evaluation/README.md). For MPR, make the splits with
+`evaluation.splits --dataset mpr --qids-dir ...`, run `baselines.run --dataset mpr
+--qids-file <pilot|eval>.txt`, then score with `evaluation.evaluate` (see docs/baselines.md §1).
 
 ## Collaboration
 Work in a task branch; open a pull request into main and request one teammate review.
