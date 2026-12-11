@@ -21,12 +21,33 @@ Q = {"qid": "q1", "question": "When did the library open?", "answer": "SECRET-GO
     ('{"status":"supported","feedback":""}', "supported"),
     ('```json\n{"status":"contradicted","feedback":"The year is different."}\n```', "contradicted"),
     ('{"status":"insufficient_evidence","feedback":"Find the opening date."}', "insufficient_evidence"),
-    ('{"status":"supported"}', "insufficient_evidence"),
+    ('{"status":"supported"}', "supported"),
+    ('Here is my verdict:\n{"status":"supported","feedback":""}', "supported"),
+    ('```json\n{"status":"contradicted","feedback":"No."}\n```\nDone.', "contradicted"),
+    ('{"note": 1} {"status":"supported","feedback":""}', "supported"),
     ('{"status":"supported","feedback":"', "insufficient_evidence"),
     ('{"status":"invalid","feedback":""}', "insufficient_evidence"),
+    ("I think the step is supported.", "insufficient_evidence"),
 ])
 def test_parse_verdict(text, status):
     assert parse_verdict(text).status == status
+
+
+def test_missing_feedback_gets_a_default_for_rejections():
+    verdict = parse_verdict('{"status":"contradicted"}')
+    assert verdict.status == "contradicted" and verdict.feedback
+
+
+@pytest.mark.parametrize(("reply", "failed"), [
+    ('Verdict: {"status":"supported","feedback":""}', False),
+    ('{"status":"supported","feedback":"', True),
+])
+def test_verifier_records_parse_failures(reply, failed):
+    verifier = GemmaVerifier(backend=ScriptedLLM([reply]))
+    passage = Retriever().retrieve("opening")[0]
+    verdict = verifier(Q["question"], [], Step("When?", "opening", "1998", ["p1"]), [passage])
+    assert verdict.parse_failed is failed
+    assert verdict.to_dict()["parse_failed"] is failed
 
 
 def test_evidence_scope_and_no_evidence_short_circuit():
