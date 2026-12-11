@@ -80,7 +80,8 @@ hop count. Source statements themselves remain available through retrieval.
 
 Start integration with a 10-question smoke run, then a fixed development pilot.
 See [baseline documentation](docs/baselines.md), [verification documentation](src/verification/README.md),
-and [evaluation documentation](src/evaluation/README.md). For MPR, make the splits with
+and [evaluation documentation](src/evaluation/README.md). On Colab, [notebooks/mpr_colab.ipynb](notebooks/mpr_colab.ipynb)
+runs the whole MPR experiment. Otherwise, make the splits with
 `evaluation.splits --dataset mpr --qids-dir ...`, run `baselines.run --dataset mpr
 --qids-file <pilot|eval>.txt`, then score with `evaluation.evaluate` (see docs/baselines.md §1).
 
