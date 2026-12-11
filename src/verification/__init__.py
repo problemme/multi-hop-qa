@@ -53,24 +53,37 @@ class GemmaVerdict(Verdict):
     output_tokens: int = 0
     model: str = ""
     revision: str | None = None
+    parse_failed: bool = False
+
+
+_DECODER = json.JSONDecoder()
+UNPARSED_FEEDBACK = "No usable verification verdict. Find direct evidence for the proposed hop."
+
+
+def _parse(text: str) -> Verdict | None:
+    """The first JSON object in text with a valid status, or None.
+
+    The object may be wrapped in a code fence or surrounded by prose ("Here is my verdict: {...}").
+    A missing or non-string feedback counts as empty. A truncated object is not a verdict.
+    """
+    for match in re.finditer(r"\{", text):
+        try:
+            data, _ = _DECODER.raw_decode(text, match.start())
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, dict) or data.get("status") not in VERDICT_STATUSES:
+            continue
+        status, feedback = data["status"], data.get("feedback")
+        if status == SUPPORTED:
+            return Verdict(status)
+        feedback = feedback.strip() if isinstance(feedback, str) else ""
+        return Verdict(status, feedback or "Find direct evidence for the proposed hop.")
+    return None
 
 
 def parse_verdict(text: str) -> Verdict:
-    text = text.strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL | re.IGNORECASE)
-    if fenced:
-        text = fenced[1]
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        data = None
-    if isinstance(data, dict):
-        status, feedback = data.get("status"), data.get("feedback")
-        if status in VERDICT_STATUSES and isinstance(feedback, str):
-            if status == SUPPORTED:
-                return Verdict(status)
-            return Verdict(status, feedback.strip() or "Find direct evidence for the proposed hop.")
-    return Verdict(INSUFFICIENT, "No usable verification verdict. Find direct evidence for the proposed hop.")
+    """Parse Gemma's reply; anything without a usable verdict is insufficient_evidence."""
+    return _parse(text) or Verdict(INSUFFICIENT, UNPARSED_FEEDBACK)
 
 
 class GemmaVerifier:
@@ -105,9 +118,10 @@ class GemmaVerifier:
         if self._backend is None:
             self._backend = _GemmaBackend(self.name, self.revision, self.dtype)
         result = self._backend.complete(messages, max_new_tokens=MAX_NEW_TOKENS)
-        verdict = parse_verdict(result.text)
+        parsed = _parse(result.text)
+        verdict = parsed or Verdict(INSUFFICIENT, UNPARSED_FEEDBACK)
         return GemmaVerdict(verdict.status, verdict.feedback, result.input_tokens, result.output_tokens,
-                            self.name, self._backend.revision)
+                            self.name, self._backend.revision, parse_failed=parsed is None)
 
 
 class _GemmaBackend:
