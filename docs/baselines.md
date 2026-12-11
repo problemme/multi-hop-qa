@@ -15,14 +15,20 @@ PYTHONPATH=src python -m baselines.run --dataset morehopqa --method ircot \
 PYTHONPATH=src python -m baselines.run --dataset meqa --split dev --method react \
     --index-root /content/drive/MyDrive/557_final/indexes \
     --out /content/drive/MyDrive/557_final/runs/<run_id>/meqa_react.jsonl --limit 10
+# MPR (main experiments): qid files from `evaluation.splits --dataset mpr --qids-dir ...`.
+PYTHONPATH=src python -m baselines.run --dataset mpr --users 0 1 2 --method react --verifier gemma \
+    --qids-file /content/drive/MyDrive/557_final/splits/mpr_qids/pilot.txt \
+    --index-root /content/drive/MyDrive/557_final/indexes \
+    --out /content/drive/MyDrive/557_final/runs/<run_id>/mpr_react_verify.jsonl
 ```
 
 | flag | meaning |
 |---|---|
 | `--method ircot\|react` | controller |
 | `--limit N`, `--qids-file f` | which questions (`--qids-file` = one qid per line, e.g. the 50-question dev pilot from evaluation) |
-| `--split` | MEQA official split; MoreHopQA has none |
-| `--scope corpus\|article` | retrieve from the whole corpus, or only the question's `oracle_doc_ids`. Default: `article` for MEQA, `corpus` for MoreHopQA (see §5) |
+| `--split` | MEQA official split; MPR `dev`/`test`/`spare` (released folds); MoreHopQA has none |
+| `--users`, `--hops` | MPR only: keep these users and hop counts (filtered before the hop count is hidden) |
+| `--scope corpus\|article` | retrieve from the whole corpus, or only the question's `oracle_doc_ids`. Default: `article` for MEQA, `corpus` for MoreHopQA (see §5). MPR is always `corpus`: each question searches only its own user's index, and `config.index_version` records `{mpr_uN: version}` |
 | `--verifier module:function` | per-hop verification, e.g. `verification:verify` once that module exists |
 | `--config` | defaults to `configs/pilot.yaml` (model, revision, `top_k`, `max_hops`, `max_repairs_per_hop`, seed) |
 | `--backend ollama --model <tag>` | use a model served by Ollama (`--ollama-url`, `--num-thread`; read from `LLM_NATIVE_URL`, `LLM_MODEL`, `CLAD_LLM_NUM_THREAD` when run inside the Turing `serve_job.sh`) |
@@ -62,7 +68,7 @@ changes), `config`. Extras:
   `{"type": "llm", "purpose": "step|propose|answer|final|rewrite", "output", "input_tokens", "output_tokens"}`,
   `{"type": "retrieve", "query", "passage_ids", "scores"}`,
   `{"type": "verdict", "candidate", "status", "feedback"}`,
-  `{"type": "repair", "attempt", "query"}`, `{"type": "parse_error", "detail"}`,
+  `{"type": "repair", "attempt", "query"}`, `{"type": "unverified_miss", "answer"}`, `{"type": "parse_error", "detail"}`,
   `{"type": "normalize_answer", "raw", "normalized"}`.
   Rejected candidates appear only here, never in `steps`.
 - `seconds`: wall time for the question.
@@ -90,7 +96,10 @@ prompts short. If the model gives no valid action, the thought is used as the se
 With a verifier, each candidate step is checked with
 `verify(question, accepted_history, candidate, passages_the_model_saw) -> Verdict`; if it is not
 `supported`, the generator rewrites the query using the verifier's feedback, retrieves, regenerates the
-step and it is verified once more (`max_repairs_per_hop` = 1). Still unsupported means abstain. A dict
+step and it is verified once more (`max_repairs_per_hop` = 1). Still unsupported means abstain, except
+that a step that is still a non-answer ("Not found in the passages") is kept as a miss
+(trace event `unverified_miss`): it makes no claim, and abstaining there would bypass ReAct's
+`max_misses` only in the verified condition. A dict
 `{"status", "feedback"}` is accepted in place of a `Verdict`. IRCoT final answers are not verified
 (they are not steps); in IRCoT a repair may also end the run if the model concludes.
 

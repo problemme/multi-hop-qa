@@ -259,3 +259,83 @@ def test_finish_normalizes_and_logs_raw_answer():
     run = IRCoT(ScriptedLLM(["So the answer is: January 3, 1867"]), FakeRetriever()).run(Q)
     assert run.final_answer == "1867-01-03"
     assert {"type": "normalize_answer", "raw": "January 3, 1867", "normalized": "1867-01-03"} in run.trace
+
+
+def test_verified_react_keeps_unrepaired_non_answers_as_misses():
+    """A hop that finds nothing is repaired, but a second miss does not abstain the whole run."""
+    llm = ScriptedLLM([
+        "Thought: find it\nAction: Search[Stanley Park]",
+        "Not found in the passages.",
+        "Query: Stanley Park designer",
+        "Not found in the passages.",                       # still a miss after the repair
+        "Thought: try the film\nAction: Search[The Prince and Me]",
+        "The Prince and Me was directed by Martha Coolidge.",
+        "Thought: done\nAction: Finish[Martha Coolidge]",
+    ])
+
+    def verify(question, history, candidate, passages):
+        if P.is_non_answer(candidate.answer):
+            return Verdict("insufficient_evidence", "Find a passage that answers this hop.")
+        return Verdict("supported")
+
+    run = ReAct(llm, FakeRetriever(), verifier=verify).run(Q)
+    assert not run.abstained and run.final_answer == "Martha Coolidge"
+    assert [s.answer for s in run.steps] == ["Not found in the passages.",
+                                             "The Prince and Me was directed by Martha Coolidge."]
+    assert [e["type"] for e in run.trace].count("repair") == 1
+    assert [e["type"] for e in run.trace].count("unverified_miss") == 1
+
+
+def test_verified_react_still_abstains_on_rejected_claims():
+    llm = ScriptedLLM(["Thought: x\nAction: Search[Stanley Park]", "Stanley Park is a film.",
+                       "Query: Stanley Park", "Stanley Park is still a film."])
+    run = ReAct(llm, FakeRetriever(), verifier=lambda *a: Verdict("contradicted", "wrong")).run(Q)
+    assert run.abstained and run.stop_reason == "unsupported_step" and run.steps == []
+
+
+def test_verified_react_max_misses_matches_unverified():
+    script = ["Thought: a\nAction: Search[Kam Heskin]", "Not found in the passages.", "Query: q1",
+              "Not found in the passages.", "Thought: b\nAction: Search[Stanley Park]",
+              "Not found in the passages.", "Query: q2", "Not found in the passages.", "Answer: unknown"]
+    verify = lambda *a: Verdict("insufficient_evidence", "find it")  # noqa: E731
+    run = ReAct(ScriptedLLM(script), FakeRetriever(), verifier=verify).run(Q)
+    assert run.stop_reason == "misses_non_answer" and len(run.steps) == 2
+
+
+def test_per_question_retriever():
+    """MPR passes a function question -> retriever, since every user has their own index."""
+    users = {"u0": FakeRetriever(), "u1": FakeRetriever()}
+    controller = IRCoT(ScriptedLLM(["So the answer is: x"] * 2), lambda q: users[q["corpus"]])
+    controller.run({**Q, "corpus": "u1"})
+    assert not users["u0"].calls and len(users["u1"].calls) == 1
+
+
+def test_mpr_runner_end_to_end(tmp_path):
+    """baselines.run --dataset mpr: each question searches only its own user's index."""
+    pytest.importorskip("scipy")
+    from retrieval.build import DEFAULTS, build_one
+    from retrieval.prepare import prepare_mpr
+    from baselines.run import main
+
+    root = tmp_path / "indexes"
+    for user, fact in [(0, "Karen gives the Carousel toy."), (1, "Bob works at Orion Labs.")]:
+        raw = tmp_path / f"question_answer_{user}.json"
+        raw.write_text(json.dumps({
+            "message": {"MG000000": fact},
+            "qa": {"3": {"RC000000#03": {"question": f"Question for user {user}?", "answer": "2",
+                                         "message": ["MG000000"], "fold_tag": 0}},
+                   "2": {"RC000000#02": {"question": "Other hop count?", "answer": "1",
+                                         "message": ["MG000000"], "fold_tag": 0}}},
+        }))
+        build_one(f"mpr_u{user}", *prepare_mpr(raw, user), root / f"mpr_u{user}", {}, DEFAULTS)
+    out = tmp_path / "runs.jsonl"
+    main(["--dataset", "mpr", "--method", "ircot", "--index-root", str(root), "--out", str(out),
+          "--split", "dev", "--hops", "3", "--fake-llm", "--config", ""])
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert sorted(r["question_id"] for r in rows) == ["mpr:u0:RC000000#03", "mpr:u1:RC000000#03"]
+    for row in rows:
+        user = row["question_id"].split(":")[1]
+        searched = [pid for e in row["trace"] if e["type"] == "retrieve" for pid in e["passage_ids"]]
+        assert searched and all(pid.startswith(f"mpr:{user}:") for pid in searched)
+        assert set(row["config"]["index_version"]) == {"mpr_u0", "mpr_u1"}
+        assert row["config"]["hops"] == [3]

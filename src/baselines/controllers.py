@@ -10,11 +10,18 @@ Rules from docs/interfaces.md:
 - Only accepted steps enter the history.
 - A rejected step gets at most `max_repairs_per_hop` repairs: rewrite the query, retrieve,
   regenerate, verify again. If it is still unsupported, the run abstains.
+- A step that says nothing was found ("Not found in the passages") makes no claim. The verifier
+  rejects it, so it is repaired like any other step; if it is still a non-answer after the repairs,
+  it is kept as a miss instead of ending the run. This keeps ReAct's miss handling (max_misses)
+  the same with and without verification.
 - At most `max_hops` proposed hops. If the model has not answered by then, it is asked once
   for a final answer from the accepted steps (stop_reason "max_hops").
 
 The verifier is any callable verify(question, accepted_history, candidate, passages) -> Verdict
 (a dict with "status" and "feedback" also works). Gold fields are never read here.
+
+The retriever is either one object with retrieve(), or a function question -> retriever for datasets
+with one index per group of questions (MPR has one per user; see retrieval.retriever_for).
 """
 from __future__ import annotations
 
@@ -49,6 +56,8 @@ class _Episode:
         self.qid = question["qid"]
         self.text = question["question"]
         self.restrict = question.get("oracle_doc_ids") if controller.restrict_to_oracle else None
+        r = controller.retriever
+        self.retriever = r if hasattr(r, "retrieve") else r(question)
         self.run = Run(question_id=self.qid, method=controller.method,
                        model_revisions={controller.llm.name: controller.llm.revision})
 
@@ -65,7 +74,7 @@ class _Episode:
         return out.text
 
     def retrieve(self, query: str) -> list[Passage]:
-        hits = self.c.retriever.retrieve(query, top_k=self.c.top_k, restrict_to=self.restrict, tag=self.qid)
+        hits = self.retriever.retrieve(query, top_k=self.c.top_k, restrict_to=self.restrict, tag=self.qid)
         self.run.retrieval_calls += 1
         self.run.trace.append({"type": "retrieve", "query": query,
                                "passage_ids": [h["passage_id"] for h in hits],
@@ -156,6 +165,7 @@ class Controller:
         regenerate(new_query) retrieves with the new query and returns
         (new candidate or None, final answer or None, passages the model saw).
         Returns ("step", Step), ("final", answer) or ("abstain", None).
+        A candidate that is still a non-answer after the repairs is returned as a step (a miss).
         """
         if self.verifier is None:
             return "step", candidate
@@ -178,6 +188,9 @@ class Controller:
             if step is None:
                 break
             candidate = step
+        if P.is_non_answer(candidate.answer):
+            ep.note(type="unverified_miss", answer=candidate.answer)
+            return "step", candidate
         return "abstain", None
 
 
