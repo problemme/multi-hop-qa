@@ -34,10 +34,16 @@ from .types import Passage, Run, Step, Verdict
 Verifier = Callable[[str, list[Step], Step, list[Passage]], Any]
 
 # Output budgets per call type, in new tokens.
-MAX_NEW_TOKENS = {"step": 96, "propose": 96, "answer": 64, "final": 32, "rewrite": 32}
+# propose was 96: Qwen4's long Thoughts used it up before "Action:", so the run searched with the
+# whole thought (Qwen4 pilot, job 80469). A cut-off proposal is now asked once for its Action.
+MAX_NEW_TOKENS = {"step": 96, "propose": 192, "answer": 64, "final": 32, "rewrite": 32, "action": 48}
 # Calls whose output is one line. Stopping at the newline keeps the model from writing the whole
 # chain in one IRCoT step (seen with qwen3 on Turing, job 80033) and saves output tokens.
-STOP = {"step": ["\n"], "answer": ["\n"], "final": ["\n"], "rewrite": ["\n"]}
+STOP = {"step": ["\n"], "answer": ["\n"], "final": ["\n"], "rewrite": ["\n"], "action": ["\n"]}
+
+# The retrieval-matched control (repair_all) rewrites every hop's query with this feedback instead of
+# a verifier's, so it gets the extra retrieval and regeneration without any evidence judgment.
+CONTROL_FEEDBACK = "Search again for more direct evidence for this step."
 
 
 def _as_verdict(v: Any) -> Verdict:
@@ -101,7 +107,13 @@ class Controller:
     def __init__(self, llm: LLM, retriever, verifier: Verifier | None = None, top_k: int = 5,
                  max_hops: int = 6, max_repairs_per_hop: int = 1, restrict_to_oracle: bool = False,
                  passage_chars: int = 1200, log_prompts: bool = False,
-                 max_new_tokens: dict[str, int] | None = None):
+                 max_new_tokens: dict[str, int] | None = None, repair_all: bool = False):
+        """repair_all: the retrieval-matched control. With no verifier, every hop gets one query
+        rewrite, retrieval and regeneration, and the regenerated step is accepted unchecked. This
+        matches the extra retrieval of +verify when every hop is rejected once (an upper bound), so
+        a gain from verification can be told apart from a gain from searching more."""
+        if repair_all and verifier is not None:
+            raise ValueError("repair_all is the no-verifier control; do not combine it with a verifier")
         self.llm = llm
         self.retriever = retriever
         self.verifier = verifier
@@ -112,15 +124,16 @@ class Controller:
         self.passage_chars = passage_chars
         self.log_prompts = log_prompts
         self.max_new_tokens = {**MAX_NEW_TOKENS, **(max_new_tokens or {})}
+        self.repair_all = repair_all
 
     @property
     def label(self) -> str:
         """Method name as recorded in Run.method, e.g. "ircot" or "ircot+verify"."""
-        return self.method + ("+verify" if self.verifier else "")
+        return self.method + ("+verify" if self.verifier else "+rewrite" if self.repair_all else "")
 
     def settings(self) -> dict:
         return {"method": self.label, "top_k": self.top_k, "max_hops": self.max_hops,
-                "max_repairs_per_hop": self.max_repairs_per_hop if self.verifier else 0,
+                "max_repairs_per_hop": self.max_repairs_per_hop if self.verifier else int(self.repair_all),
                 "restrict_to_oracle": self.restrict_to_oracle, "passage_chars": self.passage_chars,
                 "max_new_tokens": self.max_new_tokens, "decoding": "greedy"}
 
@@ -129,6 +142,10 @@ class Controller:
         ep.run.method = self.label
         self._loop(ep)
         ep.run.config = self.settings()
+        if self.verifier is not None and (name := getattr(self.verifier, "name", None)):
+            # Also for runs that never reached the verifier, so every run of a condition lists it.
+            rev = getattr(self.verifier, "resolved_revision", getattr(self.verifier, "revision", None))
+            ep.run.model_revisions.setdefault(name, rev)
         return ep.run
 
     def _loop(self, ep: _Episode) -> None:
@@ -168,7 +185,7 @@ class Controller:
         A candidate that is still a non-answer after the repairs is returned as a step (a miss).
         """
         if self.verifier is None:
-            return "step", candidate
+            return self._control_repair(ep, history, candidate, regenerate) if self.repair_all else ("step", candidate)
         for attempt in range(self.max_repairs_per_hop + 1):
             verdict = ep.verify(history, candidate, passages)
             if verdict.supported:
@@ -192,6 +209,16 @@ class Controller:
             ep.note(type="unverified_miss", answer=candidate.answer)
             return "step", candidate
         return "abstain", None
+
+
+    def _control_repair(self, ep: _Episode, history: list[Step], candidate: Step, regenerate):
+        new_query = P.parse_query(
+            ep.llm(P.rewrite_messages(ep.text, history, candidate, CONTROL_FEEDBACK), "rewrite"))
+        ep.note(type="repair", attempt=1, query=new_query, control=True)
+        step, final, _ = regenerate(new_query or candidate.query)
+        if final is not None:
+            return "final", final
+        return "step", step or candidate
 
 
 class IRCoT(Controller):
@@ -288,7 +315,14 @@ class ReAct(Controller):
         for _ in range(self.max_hops):
             messages = P.react_propose_messages(ep.text, history, last_passages if misses else None,
                                                 self.passage_chars)
-            thought, action, arg = P.parse_react(ep.llm(messages, "propose"))
+            output = ep.llm(messages, "propose")
+            thought, action, arg = P.parse_react(output)
+            if action == "invalid":
+                # Usually a long Thought cut off before its Action: ask once for the Action alone.
+                retry = messages + [{"role": "assistant", "content": output},
+                                    {"role": "user", "content": P.ACTION_ONLY}]
+                _, action, arg = P.parse_react(ep.llm(retry, "action"))
+                ep.note(type="action_retry", action=action)
             if action == "finish":
                 return self._finish(ep, arg, "answered")
             if action == "invalid" or not arg:

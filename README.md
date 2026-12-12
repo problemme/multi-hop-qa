@@ -10,7 +10,7 @@ runner (`baselines.run --dataset mpr`) are implemented.
 | Owner | Module | Deliverable |
 |---|---|---|
 | Haosen Zhang | src/baselines | Qwen inference, IRCoT/ReAct controllers, step logs |
-| Zhenghao Zhang | src/retrieval | Dataset preparation, deduplicated passages, BM25 top-5 |
+| Zhenghao Zhang | src/retrieval | Dataset preparation, deduplicated passages, BM25 top-k |
 | Xinyue Xia | src/verification | Gemma verification, verdict parsing, bounded repair |
 | Shutong Lv | src/evaluation | Splits, scoring, cost tracking, error analysis |
 
@@ -40,7 +40,7 @@ recorded. Do not treat this proposal as a record of completed runs.
 2. Run the generator with **IRCoT** (alternate a reasoning sentence with retrieval)
    or **ReAct** (choose a search action, inspect evidence, and produce a hop answer).
 3. In verification conditions, Gemma checks each proposed intermediate step against
-   retrieved evidence. Accept supported steps; otherwise rewrite the query,
+   retrieved evidence (calculations are checked in code first). Accept supported steps; otherwise rewrite the query,
    retrieve again, regenerate, and verify once more. A second rejection causes
    abstention. Only accepted steps enter the reasoning history. A hop that still
    finds nothing ("Not found in the passages") after the repair is kept as a miss,
@@ -48,11 +48,11 @@ recorded. Do not treat this proposal as a record of completed runs.
 4. Produce a final answer and save steps, retrievals, verdicts, repairs, token counts,
    timing, model revisions, index versions, and code commit.
 5. Compare IRCoT and ReAct with and without verification on the same questions.
-   Include a matched-retrieval control to distinguish verification gains from gains
-   due to additional retrieval.
+   Include a matched-retrieval control (`--control`, recorded as `<method>+rewrite`) to
+   distinguish verification gains from gains due to additional retrieval.
 
-Current pilot defaults are BM25 top-5, at most six proposed hops, and one repair
-per hop. At the hop limit, controllers request a final answer from accepted steps.
+Current pilot defaults are BM25 top-10 (chosen by a top_k 5 vs 10 sweep on MPR dev,
+docs/baselines.md §8), at most six proposed hops, and one repair per hop. At the hop limit, controllers request a final answer from accepted steps.
 Six hops is a controller budget, not MPR's dataset hop count; choose and record the
 budget for the selected MPR subset. Normal final-answer paths currently bypass
 verification; an IRCoT final answer generated during repair is verified.

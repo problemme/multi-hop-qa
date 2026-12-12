@@ -4,7 +4,7 @@ Owner: Haosen Zhang. Qwen generation with IRCoT and ReAct controllers, with or w
 verification, writing one `Run` record (docs/interfaces.md) per question with a step log.
 Needs a GPU for Qwen; everything else (tests, `--fake-llm` dry runs) runs on CPU.
 
-## 1. Run (Colab)
+## 1. Run (Colab or Turing)
 
 ```bash
 pip install -r requirements.txt
@@ -29,13 +29,15 @@ PYTHONPATH=src python -m baselines.run --dataset mpr --users 0 1 2 --method reac
 | `--split` | MEQA official split; MPR `dev`/`test`/`spare` (released folds); MoreHopQA has none |
 | `--users`, `--hops` | MPR only: keep these users and hop counts (filtered before the hop count is hidden) |
 | `--scope corpus\|article` | retrieve from the whole corpus, or only the question's `oracle_doc_ids`. Default: `article` for MEQA, `corpus` for MoreHopQA (see §5). MPR is always `corpus`: each question searches only its own user's index, and `config.index_version` records `{mpr_uN: version}` |
-| `--verifier module:function` | per-hop verification, e.g. `verification:verify` once that module exists |
-| `--config` | defaults to `configs/pilot.yaml` (model, revision, `top_k`, `max_hops`, `max_repairs_per_hop`, seed) |
+| `--verifier gemma\|module:function` | per-hop verification. `gemma` uses `verifier`, `verifier_revision` and `verifier_check_calculations` from `--config` (src/verification/README.md) |
+| `--config` | defaults to `configs/pilot.yaml` (models, revisions, `top_k`, `max_hops`, `max_repairs_per_hop`, `max_misses`, seed) |
 | `--backend ollama --model <tag>` | use a model served by Ollama (`--ollama-url`, `--num-thread`; read from `LLM_NATIVE_URL`, `LLM_MODEL`, `CLAD_LLM_NUM_THREAD` when run inside the Turing `serve_job.sh`) |
+| `--control` | retrieval-matched control, recorded as `<method>+rewrite` (§3). Not with `--verifier` |
+| `--top-k`, `--max-hops`, `--max-misses` | override the config for one run. The config uses `top_k: 10`, chosen by a 90-question MPR dev sweep (users 0–2, hops 3–5): vs 5, ReAct EM 39 → 53 (p = 0.01), IRCoT 34 → 39 (n.s.), evidence recall +13–14 points, 18–39% more tokens |
 | `--fake-llm` | stub that always answers "unknown": tests the pipeline without a GPU |
 | `--log-prompts` | also store full prompts in the trace (large) |
 
-Re-running with the same `--out` skips questions already written, so an interrupted Colab session
+Re-running with the same `--out` skips questions already written, so an interrupted session
 resumes. Questions that raise an error are printed and not written, so the next run retries them.
 
 From Python:
@@ -55,26 +57,28 @@ run.to_dict()
 ## 2. Output: one JSON line per question
 
 The `Run` fields of docs/interfaces.md: `question_id`, `method` (`ircot`, `react`, `ircot+verify`,
-`react+verify`), `steps` (accepted only), `final_answer`, `abstained`, `input_tokens`,
+`react+verify`, `ircot+rewrite`, `react+rewrite`), `steps` (accepted only), `final_answer`, `abstained`, `input_tokens`,
 `output_tokens`, `retrieval_calls`, `model_revisions`, `code_commit` (`-dirty` if uncommitted
 changes), `config`. Extras:
 
 - `config` also holds `dataset`, `split`, `scope`, `index_version`, `generator`, `seed`, `verifier`
   and the controller settings, so a line is self-describing.
 - `stop_reason`: `answered`, `max_hops` (forced final answer after six hops), `unsupported_step`
-  (verification failed after the repair, so the run abstained), or `*_empty` if the answer was empty
+  (verification failed after the repair, so the run abstained), `misses` (ReAct: `max_misses` misses in
+  a row, then a forced final answer), or `*_empty` if the answer was empty
   (counted as abstained).
 - `trace`: the step log, in order. Each event is one of
-  `{"type": "llm", "purpose": "step|propose|answer|final|rewrite", "output", "input_tokens", "output_tokens"}`,
+  `{"type": "llm", "purpose": "step|propose|action|answer|final|rewrite", "output", "input_tokens", "output_tokens"}`,
   `{"type": "retrieve", "query", "passage_ids", "scores"}`,
   `{"type": "verdict", "candidate", "status", "feedback"}`,
-  `{"type": "repair", "attempt", "query"}`, `{"type": "unverified_miss", "answer"}`, `{"type": "parse_error", "detail"}`,
+  `{"type": "repair", "attempt", "query"}` (`"control": true` in `+rewrite` runs), `{"type": "action_retry", "action"}`, `{"type": "unverified_miss", "answer"}`, `{"type": "parse_error", "detail"}`,
   `{"type": "normalize_answer", "raw", "normalized"}`.
   Rejected candidates appear only here, never in `steps`.
 - `seconds`: wall time for the question.
 
 Token counts are Qwen tokenizer counts of the full prompt and the new tokens, summed over all calls
-of the question (the verifier's own tokens are not included; the verification module records those).
+of the question. When the verifier logs its own tokens (Gemma does), `input_tokens` and `output_tokens`
+become `{"generator": ..., "verifier": ...}`. `+verify` and `+rewrite` runs also have `repair_count`.
 
 ## 3. Controllers
 
@@ -89,10 +93,15 @@ IRCoT has no explicit sub-questions, so per-hop scoring has to match sentences a
 `Action: Search[query]` or `Action: Finish[answer]`; after a search, a second call states the hop's
 answer from the `top_k` passages in one sentence. A step is `Step(subquestion=<thought>, query, answer,
 passage_ids)`. Earlier hops appear in the prompt as their accepted steps, not raw passages, to keep
-prompts short. If the model gives no valid action, the thought is used as the search query.
+prompts short. If the reply has no valid action (usually a long Thought cut off by the token budget),
+the model is asked once for the Action line alone (trace event `action_retry`); if that also fails, the
+thought is used as the search query. The hop-answer call states the fact the passages give for the
+Thought, and answers "Not found in the passages" only when no passage addresses it.
 
-**Shared rules** (docs/interfaces.md): greedy decoding; only accepted steps enter the history; at most
-`max_hops` = 6 proposed hops, then one forced final-answer call from the accepted steps.
+**Shared rules** (docs/interfaces.md): greedy decoding; only accepted steps enter the history; `top_k` = 10
+passages per search; at most `max_hops` = 6 proposed hops, then one forced final-answer call from the
+accepted steps. Output budgets per call (`MAX_NEW_TOKENS`): step 96, propose 192, action 48, answer 64,
+final 32, rewrite 32.
 With a verifier, each candidate step is checked with
 `verify(question, accepted_history, candidate, passages_the_model_saw) -> Verdict`; if it is not
 `supported`, the generator rewrites the query using the verifier's feedback, retrieves, regenerates the
@@ -101,7 +110,14 @@ that a step that is still a non-answer ("Not found in the passages") is kept as 
 (trace event `unverified_miss`): it makes no claim, and abstaining there would bypass ReAct's
 `max_misses` only in the verified condition. A dict
 `{"status", "feedback"}` is accepted in place of a `Verdict`. IRCoT final answers are not verified
-(they are not steps); in IRCoT a repair may also end the run if the model concludes.
+(they are not steps); in IRCoT a repair may also end the run if the model concludes. Every run of a
+verified condition lists the verifier in `model_revisions`, even if it never reached the verifier.
+
+**Retrieval-matched control** (`--control`, method `ircot+rewrite` / `react+rewrite`). No verifier:
+every hop gets one query rewrite (with fixed feedback "Search again for more direct evidence"), one extra
+retrieval and a regenerated step, which is accepted unchecked. This is the most extra retrieval `+verify`
+can do (every hop rejected once), so if `+verify` beats `+rewrite`, the gain is not just from searching
+more. Compare `ircot_verify:ircot_rewrite` as well as `ircot_verify:ircot`.
 
 Prompts (`prompts.py`) use one hand-written example ("Night Harbor", invented), not dataset questions.
 Qwen's thinking mode is off (`enable_thinking=False`) and any `<think>` block is stripped. With
@@ -118,8 +134,9 @@ Free-text answers (all of MEQA so far) are left alone.
 
 `pytest -q tests/test_baselines.py` uses a scripted LLM and a fake retriever (plus a tiny real BM25
 index if scipy is installed). It checks parsing, both controllers, repair then accept, abstain after one
-repair, the six-hop limit, article scope, that gold fields never reach a prompt, and runner resume.
-Not covered: real Qwen output. The prompts have not yet been tried on the real model.
+repair, the six-hop limit, article scope, that gold fields never reach a prompt, runner resume, the
+`+rewrite` control, the ReAct action retry and the config overrides. Not covered: real Qwen output; the
+prompts were tuned on the Turing pilots (§6–8).
 
 ## 5. Open decisions (need team agreement)
 
@@ -179,5 +196,39 @@ the "copy the exact words" rule; tightening it is the next step. Samples this sm
 Before the fix, 13 of 50 IRCoT answers on MoreHopQA were right but in another format ("January 3, 1867",
 "42,636", "3+1+8 = 12", "01100111"). After it, the model mostly follows the rules itself (the normaliser
 changed 3 of 50 answers). Verification still lowers MoreHopQA EM (-18 IRCoT, -34 ReAct, both p < 0.001);
-see issue #8.
+see issue #8. The fixes after it narrowed that gap; see §8.
 
+## 8. Qwen4 and MPR pilots (2026-12-10 to 12-12, `qwen4:35b-a3b-q4_K_M` via Ollama, Gemma FP16 verifier)
+
+Fixes made after the Qwen3.8 pilot, all covered by tests: the verifier sees only the claim, the accepted
+facts and the passages, not the question; calculations are checked in code before Gemma
+(`verification/calc.py`); a cut-off Gemma reply still yields its status; ReAct gets a larger propose budget
+and one action retry; the ReAct hop-answer prompt gives up less often; the `+rewrite` control was added.
+
+MoreHopQA / MEQA, 50 pilot questions each, EM % (jobs 80474–80477, `top_k` 5):
+
+| | IRCoT | ReAct | IRCoT + verify | ReAct + verify | IRCoT + rewrite | ReAct + rewrite |
+|---|---|---|---|---|---|---|
+| MoreHopQA | 66 | 68 | 52 (22% abstained) | 60 | 64 | 66 |
+| MEQA | 20 | 10 | 14 | 12 | 18 | 12 |
+
+MPR, 45 pilot questions (users 0–2, hops 3–5), EM % (jobs 80490–80492, `top_k` 5):
+
+| | plain | + rewrite | + verify |
+|---|---|---|---|
+| IRCoT | 31.1 | 51.1 | 28.9 (29% abstained) |
+| ReAct | 53.3 | 26.7 | 46.7 |
+
+Verify vs plain is within noise (IRCoT p = 0.90, ReAct p = 0.39). In `react+rewrite`, 18 of 45 runs hit
+`max_misses`: the control's repair searches count as misses, which is unfair to it and still to fix.
+Repeat runs differ by about ±6 EM on 50 questions even with greedy decoding.
+
+`top_k` sweep, 90 MPR dev questions (10 per user × hop, seed 42, not the pilot; jobs 80493–80494), plain
+conditions, 89 questions shared by both runs (one Ollama HTTP 500 at `top_k` 5):
+
+| | EM % | evidence recall % | abstained % | tokens / question |
+|---|---|---|---|---|
+| IRCoT, k 5 → 10 | 33.7 → 39.3 (p = 0.36) | 43.4 → 56.4 | 0 → 0 | 3,849 → 4,533 |
+| ReAct, k 5 → 10 | 39.3 → 52.8 (p = 0.013) | 57.2 → 71.4 | 18.0 → 10.1 | 3,863 → 5,364 |
+
+So `configs/pilot.yaml` now uses `top_k: 10`. Not yet measured with the verifier.

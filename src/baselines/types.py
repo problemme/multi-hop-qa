@@ -80,6 +80,6 @@ class Run:
         if any("input_tokens" in event for event in verdicts):
             for key in ("input_tokens", "output_tokens"):
                 d[key] = {"generator": d[key], "verifier": sum(event.get(key, 0) for event in verdicts)}
-        if self.method.endswith("+verify"):
+        if self.method.endswith(("+verify", "+rewrite")):
             d["repair_count"] = sum(event["type"] == "repair" for event in self.trace)
         return d

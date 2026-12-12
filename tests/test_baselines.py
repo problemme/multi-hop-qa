@@ -339,3 +339,78 @@ def test_mpr_runner_end_to_end(tmp_path):
         assert searched and all(pid.startswith(f"mpr:{user}:") for pid in searched)
         assert set(row["config"]["index_version"]) == {"mpr_u0", "mpr_u1"}
         assert row["config"]["hops"] == [3]
+
+
+def test_first_sentence_splits_after_a_year():
+    # Qwen4 (job 80471) wrote "... died on 17 January 1240. To determine the day ..." as one step.
+    assert P.first_sentence("She died on 17 January 1240. To determine the day, I count.") == \
+        "She died on 17 January 1240."
+    assert P.first_sentence("It cost 3.5 million in 1998.") == "It cost 3.5 million in 1998."
+    assert P.first_sentence("Route 66 is long.") == "Route 66 is long."
+
+
+def test_react_asks_for_the_action_when_the_thought_was_cut_off():
+    llm = ScriptedLLM([
+        "Thought: I need the film where Kam Heskin plays Paige Morgan, then its director, then",
+        "Action: Search[Kam Heskin Paige Morgan]",
+        "Kam Heskin played Paige Morgan in The Prince and Me.",
+        "Thought: Done.\nAction: Finish[The Prince and Me]",
+    ])
+    run = ReAct(llm, FakeRetriever()).run(Q)
+    assert run.steps[0].query == "Kam Heskin Paige Morgan"
+    assert run.final_answer == "The Prince and Me"
+    assert llm.calls[1][-1]["content"] == P.ACTION_ONLY
+    assert {"type": "action_retry", "action": "search"} in run.trace
+
+
+def test_retrieval_matched_control_repairs_every_hop_without_a_verifier():
+    llm = ScriptedLLM([
+        "Thought: Which film?\nAction: Search[Kam Heskin]",
+        "Kam Heskin played Paige Morgan in The Prince and Me.",
+        "Query: Kam Heskin Paige Morgan film",
+        "Kam Heskin played Paige Morgan in The Prince and Me, a 2004 film.",
+        "Thought: Done.\nAction: Finish[The Prince and Me]",
+    ])
+    r = FakeRetriever()
+    run = ReAct(llm, r, repair_all=True).run(Q)
+    assert run.method == "react+rewrite"
+    assert run.retrieval_calls == 2  # one search plus the control's extra one
+    assert run.steps[0].answer.endswith("a 2004 film.")
+    assert run.config["max_repairs_per_hop"] == 1
+    assert run.to_dict()["repair_count"] == 1
+    assert not any(e["type"] == "verdict" for e in run.trace)
+    with pytest.raises(ValueError):
+        ReAct(llm, r, verifier=lambda *a: Verdict("supported"), repair_all=True)
+
+
+def test_runs_list_the_verifier_even_when_it_was_never_called():
+    class Named:
+        name, resolved_revision = "gemma-test", "abc123"
+
+        def __call__(self, *a):
+            return Verdict("supported")
+
+    run = IRCoT(ScriptedLLM(["So the answer is: Martha Coolidge"]), FakeRetriever(), verifier=Named()).run(Q)
+    assert run.model_revisions["gemma-test"] == "abc123"
+
+
+def test_cli_overrides_and_control(tmp_path, monkeypatch):
+    import baselines.run as R
+
+    seen = {}
+    monkeypatch.setattr(R, "run_all", lambda controller, qs, out, extra: seen.update(c=controller) or {})
+    root = tmp_path / "idx"
+    pytest.importorskip("scipy")
+    from retrieval.build import DEFAULTS, build_one
+    build_one("morehopqa", [{"doc_id": "d:a", "title": "Kam Heskin", "text": PASSAGES["d:a"][1],
+                             "source": "morehopqa", "meta": {}}],
+              [{"qid": "q1", "question": Q["question"], "dataset": "morehopqa", "split": None}],
+              {}, root / "morehopqa", {}, DEFAULTS)
+    R.main(["--dataset", "morehopqa", "--method", "react", "--index-root", str(root), "--out",
+            str(tmp_path / "o.jsonl"), "--fake-llm", "--control", "--top-k", "10", "--max-hops", "8",
+            "--max-misses", "3"])
+    c = seen["c"]
+    assert (c.top_k, c.max_hops, c.max_misses, c.label) == (10, 8, 3, "react+rewrite")
+    with pytest.raises(SystemExit):
+        R.main(["--dataset", "morehopqa", "--method", "react", "--index-root", str(root), "--out",
+                str(tmp_path / "o.jsonl"), "--fake-llm", "--control", "--verifier", "gemma"])

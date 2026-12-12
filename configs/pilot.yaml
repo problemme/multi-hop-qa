@@ -2,12 +2,14 @@ generator: Qwen/Qwen3.5-4B
 verifier: google/gemma-4-E2B-it
 # Resolve and pin exact model revisions before evaluation.
 generator_revision: null
-verifier_revision: null
+verifier_revision: 4adf15748de9e1a0097b6274cee9c15836c41c37   # used in every pilot run so far
+verifier_check_calculations: true   # check ASCII/binary/letter counts/dates/arithmetic in code, not Gemma
 # Quadro RTX 8000 (Turing) pilot uses FP16 for both Transformers models.
 inference_dtype: float16
 retriever: bm25
-top_k: 5
+top_k: 10           # MPR dev sweep (90 q): ReAct EM 39 -> 53, IRCoT 34 -> 39 vs top_k 5
 max_hops: 6
 max_repairs_per_hop: 1
+max_misses: 2        # ReAct: misses in a row before a forced final answer
 seed: 42
 pilot_size: 50

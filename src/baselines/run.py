@@ -65,7 +65,8 @@ def load_verifier(spec: str | None, cfg: dict | None = None):
 
         cfg = cfg or {}
         return GemmaVerifier(cfg.get("verifier", DEFAULT_MODEL), cfg.get("verifier_revision"),
-                             dtype=cfg.get("inference_dtype", "auto"))
+                             dtype=cfg.get("inference_dtype", "auto"),
+                             check_calculations=cfg.get("verifier_check_calculations", True))
     module, _, func = spec.partition(":")
     return getattr(importlib.import_module(module), func or "verify")
 
@@ -80,11 +81,12 @@ def fake_llm() -> ScriptedLLM:
 
 
 def build_controller(method: str, llm, retriever, cfg: dict, verifier=None, scope: str = "corpus",
-                     log_prompts: bool = False) -> Controller:
+                     log_prompts: bool = False, repair_all: bool = False) -> Controller:
+    extra = {"max_misses": cfg["max_misses"]} if method == "react" and "max_misses" in cfg else {}
     return CONTROLLERS[method](
         llm, retriever, verifier=verifier, top_k=cfg.get("top_k", 5), max_hops=cfg.get("max_hops", 6),
         max_repairs_per_hop=cfg.get("max_repairs_per_hop", 1), restrict_to_oracle=(scope == "article"),
-        log_prompts=log_prompts)
+        log_prompts=log_prompts, repair_all=repair_all, **extra)
 
 
 def done_qids(path: Path) -> set[str]:
@@ -153,6 +155,12 @@ def main(argv: list[str] | None = None) -> None:
                     help="retrieve from the whole corpus or the question's own passages "
                          "(default: article for MEQA, corpus for MoreHopQA; MPR: corpus = the user's index)")
     ap.add_argument("--verifier", default=None, help="gemma (uses model and revision from --config), or module:function")
+    ap.add_argument("--control", action="store_true",
+                    help="retrieval-matched control: one query rewrite + retrieval per hop, no verifier "
+                         "(recorded as <method>+rewrite)")
+    ap.add_argument("--top-k", type=int, default=None, help="override top_k from --config")
+    ap.add_argument("--max-hops", type=int, default=None, help="override max_hops from --config")
+    ap.add_argument("--max-misses", type=int, default=None, help="ReAct: override max_misses from --config")
     ap.add_argument("--fake-llm", action="store_true")
     ap.add_argument("--backend", choices=["hf", "ollama"], default="hf",
                     help="hf = transformers (config generator/generator_revision); ollama = a running Ollama server")
@@ -165,6 +173,11 @@ def main(argv: list[str] | None = None) -> None:
     from retrieval import load_questions, load_retriever, retriever_for
 
     cfg = load_config(args.config)
+    for key in ("top_k", "max_hops", "max_misses"):
+        if getattr(args, key) is not None:
+            cfg[key] = getattr(args, key)
+    if args.control and args.verifier:
+        sys.exit("--control is the no-verifier condition; drop --verifier")
     mpr = args.dataset == "mpr"
     if (args.users or args.hops) and not mpr:
         sys.exit("--users and --hops apply to MPR only")
@@ -209,7 +222,7 @@ def main(argv: list[str] | None = None) -> None:
         llm = QwenLLM(cfg.get("generator", "Qwen/Qwen3.5-4B"),
                       revision=cfg.get("generator_revision"), dtype=cfg.get("inference_dtype", "auto"))
     controller = build_controller(args.method, llm, retriever, cfg, load_verifier(args.verifier, cfg), scope,
-                                  args.log_prompts)
+                                  args.log_prompts, repair_all=args.control)
     extra = {"dataset": args.dataset, "split": args.split, "scope": scope,
              "index_version": index_version, "generator": llm.name, "seed": cfg.get("seed"),
              "verifier": args.verifier, "code_commit": code_commit()}
