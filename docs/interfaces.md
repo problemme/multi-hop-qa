@@ -15,6 +15,7 @@ output_tokens, retrieval_calls, model_revisions, code_commit, config.
 Gold labels live in the evaluation dataset, not Step or Passage.
 Only accepted steps enter the history. Failed steps trigger at most one
 query rewrite + retrieval + regeneration + verification attempt.
-If still unsupported, abstain. Stop after at most six proposed hops.
+If still unsupported, abstain, except that a step that is still a non-answer
+("Not found in the passages") is kept as a miss. Stop after at most six proposed hops.
 Score abstentions as incorrect in final-answer metrics.
 Annotated-subquestion diagnostics are separate from autonomous end-to-end runs.

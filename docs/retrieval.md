@@ -204,4 +204,5 @@ use `--split dev` or build fewer users for a quick check.
 3. **Which users and hops.** Suggested: users 0–2, hops 3–5, dev for prompt work, test for final
    numbers, a fixed-seed sample per hop shared by everyone. To be agreed with evaluation.
 4. **top_k.** Statements are about 8 words, so top-5 is a short context. The paper uses top-20.
-   Suggest keeping 5 as the main setting and trying 10 on dev.
+   Tried on dev (90 questions, users 0–2, hops 3–5): top-10 raised evidence recall by 13–14 points
+   and ReAct EM from 39 to 53, so the pilot config now uses 10 (docs/baselines.md §8).

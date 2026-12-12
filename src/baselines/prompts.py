@@ -87,7 +87,8 @@ REACT_SYSTEM = f"""You answer multi-hop questions by searching a passage collect
 Each turn, write one Thought saying what you need to find next, then one Action:
   Search[<short search query>]   to look something up
   Finish[<answer>]               when the steps so far answer the question
-Use Finish only when the answer follows from the steps so far. {ANSWER_RULES} {EVENT_RULE}
+Keep the Thought to one sentence. Use Finish only when the answer follows from the steps so far.
+{ANSWER_RULES} {EVENT_RULE}
 If a search found nothing, search for a different part of the question instead of rephrasing the same search.
 
 Example
@@ -113,9 +114,15 @@ Action: Search[seized after the warehouse raid]
 Thought: The raid was followed by the seizure of 40 rifles.
 Action: Finish[40 rifles]"""
 
-REACT_ANSWER_SYSTEM = """Answer the sub-question using only the passages. Reply with one short sentence that
-states the fact, for example "Night Harbor was directed by Elena Marsh." If the passages do not
-contain the answer, reply exactly: Not found in the passages."""
+# The Qwen4 pilot (job 80469) answered "Not found" on 66 hops, 59 of them with the right passage
+# retrieved: the sub-question is the model's Thought, often broad ("find information about X and
+# her mother"), and a strict "answer it or say not found" rule made it give up.
+REACT_ANSWER_SYSTEM = """State the fact from the passages that best answers the sub-question, in one short
+sentence, for example "Night Harbor was directed by Elena Marsh." If the sub-question asks for several
+things, state the one the passages give. Use only the passages. Reply exactly "Not found in the
+passages." only if no passage says anything about what the sub-question asks."""
+
+ACTION_ONLY = "Now write only the Action line: Action: Search[<query>] or Action: Finish[<answer>]"
 
 
 def format_history(history: list[Step]) -> str:
@@ -224,7 +231,9 @@ def is_non_answer(answer: str) -> bool:
 def first_sentence(text: str) -> str:
     """The first line, cut after its first sentence end (but not inside numbers like 3.5 or initials)."""
     line = text.strip().split("\n")[0].strip()
-    m = re.search(r"(?<!\b[A-Z])(?<!\d)[.!?](?=\s|$)", line)
+    # A period after a digit ends a sentence only before a capital letter, so "died in 1240. To
+    # determine ..." splits (Qwen4 job 80471) but "3.5" and "No. 5 is" do not.
+    m = re.search(r"(?<!\b[A-Z])(?<!\d)[.!?](?=\s|$)|(?<=\d)\.(?=\s+[A-Z])", line)
     return line[:m.end()].strip() if m else line
 
 

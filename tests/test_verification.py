@@ -25,12 +25,20 @@ Q = {"qid": "q1", "question": "When did the library open?", "answer": "SECRET-GO
     ('Here is my verdict:\n{"status":"supported","feedback":""}', "supported"),
     ('```json\n{"status":"contradicted","feedback":"No."}\n```\nDone.', "contradicted"),
     ('{"note": 1} {"status":"supported","feedback":""}', "supported"),
-    ('{"status":"supported","feedback":"', "insufficient_evidence"),
+    # Cut off at the token limit after the status (55 of 290 replies in job 80471): the status counts.
+    ('{"status":"supported","feedback":"', "supported"),
+    ('{"status": "contradicted", "feedback": "The passage says 1997 and', "contradicted"),
+    ('{"stat', "insufficient_evidence"),
     ('{"status":"invalid","feedback":""}', "insufficient_evidence"),
     ("I think the step is supported.", "insufficient_evidence"),
 ])
 def test_parse_verdict(text, status):
     assert parse_verdict(text).status == status
+
+
+def test_cut_off_rejection_keeps_partial_feedback():
+    verdict = parse_verdict('{"status": "insufficient_evidence", "feedback": "No passage gives the bir')
+    assert verdict.status == "insufficient_evidence" and verdict.feedback == "No passage gives the bir"
 
 
 def test_missing_feedback_gets_a_default_for_rejections():
@@ -40,7 +48,8 @@ def test_missing_feedback_gets_a_default_for_rejections():
 
 @pytest.mark.parametrize(("reply", "failed"), [
     ('Verdict: {"status":"supported","feedback":""}', False),
-    ('{"status":"supported","feedback":"', True),
+    ('{"status":"supported","feedback":"', False),
+    ('{"stat', True),
 ])
 def test_verifier_records_parse_failures(reply, failed):
     verifier = GemmaVerifier(backend=ScriptedLLM([reply]))
@@ -64,22 +73,45 @@ def test_evidence_scope_and_no_evidence_short_circuit():
 
 
 def test_prompt_scopes_verification_to_the_current_step():
-    """Issue #8: the question is context only, and later hops are not this step's job."""
+    """Issue #8: the verifier sees only the claim, its task, accepted facts and passages.
+
+    The original question and the retrieval query (for IRCoT's first step, the whole question) are
+    left out, so the verifier cannot reject a true step for not answering the whole question.
+    """
     backend = ScriptedLLM(['{"status":"supported","feedback":""}'])
     verifier = GemmaVerifier(backend=backend)
-    history = [Step("Who?", "founder", "Ada founded it.", ["p0"])]
-    verifier(Q["question"], history, Step("When?", "opening", "1998", ["p1"]),
+    history = [Step("Who?", "founder", "Ada founded it.", ["p0"]),
+               Step("Where?", "site", "Not found in the passages.", ["p0"])]
+    verifier(Q["question"], history, Step("When?", Q["question"], "1998", ["p1"]),
              Retriever().retrieve("opening"))
     system, user = backend.calls[0]
     prompt = json.loads(user["content"])
-    assert set(prompt) == {"original_question_context_only", "accepted_history", "candidate", "passages"}
-    assert prompt["original_question_context_only"] == Q["question"]
-    assert prompt["accepted_history"] == [history[0].to_dict()]
+    assert list(prompt) == ["claim", "task", "established_facts", "passages"]
+    assert prompt["claim"] == "1998" and prompt["task"] == "When?"
+    assert prompt["established_facts"] == ["Ada founded it."]  # misses are not facts
+    assert Q["question"] not in user["content"]
     instructions = system["content"]
-    assert "does not need to answer the original question" in instructions
-    assert "later hop" in instructions
-    assert "does not need to appear verbatim" in instructions
+    assert "do not ask for anything beyond what the claim states" in instructions
+    assert "does not need to appear in a passage" in instructions
+    assert "ASCII" in instructions and "binary" in instructions  # job 80473: conversions were rejected as outside facts
+    assert "status first" in instructions
 
+
+def test_ircot_step_has_no_task_field():
+    backend = ScriptedLLM(['{"status":"supported","feedback":""}'])
+    GemmaVerifier(backend=backend)(Q["question"], [], Step("", Q["question"], "It opened in 1998.", ["p1"]),
+                                   Retriever().retrieve("opening"))
+    assert list(json.loads(backend.calls[0][1]["content"])) == ["claim", "established_facts", "passages"]
+
+
+def test_local_model_folder_revision(tmp_path):
+    from verification import local_commit
+
+    meta = tmp_path / ".cache" / "huggingface" / "download"
+    meta.mkdir(parents=True)
+    (meta / "config.json.metadata").write_text("4adf157" + "0" * 33 + "\netag\n1700000000\n")
+    assert local_commit(str(tmp_path)) == "4adf157" + "0" * 33
+    assert local_commit(str(tmp_path / "missing")) is None
 
 def test_react_repairs_and_logs_verifier_cost(tmp_path):
     backend = ScriptedLLM([

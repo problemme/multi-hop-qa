@@ -1,11 +1,28 @@
 # Gemma verification
 
 The verifier checks each proposed IRCoT or ReAct hop against the passages shown
-to the generator. It uses the accepted history to resolve references and
-returns a shared Verdict with a status and short feedback. Malformed replies,
-missing evidence, and empty answers are treated as insufficient evidence. The
+to the generator. Gemma sees only `claim` (the step), `task` (ReAct's sub-question,
+when there is one), `established_facts` (accepted earlier steps, without misses)
+and `passages`. The original question and the retrieval query are left out: with
+them, Gemma rejected true steps for not answering the whole question (issue #8).
+Calculations and string operations count as supported when their inputs are
+established. It returns a shared Verdict with a status and feedback of at most
+20 words; a reply cut off after its status still counts. Replies without a status,
+missing evidence, and empty answers are treated as insufficient evidence. A model
+loaded from a local folder logs the commit from its download metadata. The
 controller uses the feedback to rewrite the query and retry once with the
 default pilot settings. A second rejection causes abstention.
+
+Before Gemma runs, `calc.py` checks calculations in code: ASCII codes, binary,
+letter counts, string reversal, letter positions, date offsets, days between
+dates, and arithmetic written as `a op b = c`. Gemma rejected correct ones as
+missing from the passages (job 80476). A wrong result is contradicted, with the
+right value as feedback. A sentence that only states a calculation, or a
+calculation on part of a name ("Ringo Starr's first name "Ringo" has 5 letters"),
+is accepted without calling Gemma (`checked_by: "code"` in the trace). Any other
+sentence goes to Gemma, with the checked results added to `established_facts`.
+Set `verifier_check_calculations: false` in the config to turn the check off
+for an ablation.
 
 ## Run on Colab or RTX 8000
 
