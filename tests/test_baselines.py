@@ -235,6 +235,36 @@ def test_ollama_sends_think_only_to_thinking_models(monkeypatch, capabilities, e
     assert out.text == "So the answer is: 4" and llm.revision == "abc"
 
 
+def test_ollama_retries_server_errors_but_not_client_errors(monkeypatch):
+    import io
+    import urllib.error
+    import urllib.request
+    from baselines.llm import OllamaLLM
+    replies = []
+
+    def fake_urlopen(req, timeout=None):
+        r = replies.pop(0)
+        if isinstance(r, int):
+            raise urllib.error.HTTPError(req.full_url, r, "err", {}, io.BytesIO(b""))
+        return io.BytesIO(json.dumps(r).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    replies[:] = [500, {"digest": "abc"}, 503, 500,
+                  {"message": {"content": "ok"}, "prompt_eval_count": 1, "eval_count": 1}]
+    llm = OllamaLLM("m", retry_waits=(0, 0, 0))
+    waits = []
+    llm._sleep = waits.append
+    assert llm.complete([{"role": "user", "content": "q"}]).text == "ok"
+    assert waits == [0, 0] and not replies
+    replies[:] = [500, 500, 500, 500]
+    with pytest.raises(urllib.error.HTTPError):
+        llm.complete([{"role": "user", "content": "q"}])
+    replies[:] = [400, {"message": {"content": "never"}}]
+    with pytest.raises(urllib.error.HTTPError):
+        llm.complete([{"role": "user", "content": "q"}])
+    assert len(replies) == 1
+
+
 @pytest.mark.parametrize("raw, expected", [
     ("January 3, 1867", "1867-01-03"),
     ("27 June 1945", "1945-06-27"),
@@ -383,6 +413,20 @@ def test_retrieval_matched_control_repairs_every_hop_without_a_verifier():
         ReAct(llm, r, verifier=lambda *a: Verdict("supported"), repair_all=True)
 
 
+def test_control_keeps_a_found_answer_when_the_extra_search_finds_nothing():
+    llm = ScriptedLLM([
+        "Thought: Which film?\nAction: Search[Kam Heskin]",
+        "Kam Heskin played Paige Morgan in The Prince and Me.",
+        "Query: Paige Morgan actress film",
+        "Not found in the passages.",
+        "Thought: Done.\nAction: Finish[The Prince and Me]",
+    ])
+    run = ReAct(llm, FakeRetriever(), repair_all=True).run(Q)
+    assert run.steps[0].answer == "Kam Heskin played Paige Morgan in The Prince and Me."
+    assert any(e["type"] == "control_kept_original" for e in run.trace)
+    assert run.final_answer == "The Prince and Me"
+
+
 def test_runs_list_the_verifier_even_when_it_was_never_called():
     class Named:
         name, resolved_revision = "gemma-test", "abc123"
@@ -414,3 +458,67 @@ def test_cli_overrides_and_control(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         R.main(["--dataset", "morehopqa", "--method", "react", "--index-root", str(root), "--out",
                 str(tmp_path / "o.jsonl"), "--fake-llm", "--control", "--verifier", "gemma"])
+
+
+def test_ollama_digest_must_match_the_pinned_one():
+    from types import SimpleNamespace
+    from baselines.run import check_ollama_digest
+    cfg = {"ollama_digests": {"qwen4:x": "abc"}}
+    assert check_ollama_digest(SimpleNamespace(name="qwen4:x", revision="abc"), cfg) is None
+    assert "config pins abc" in check_ollama_digest(SimpleNamespace(name="qwen4:x", revision="zzz"), cfg)
+    assert check_ollama_digest(SimpleNamespace(name="other", revision="zzz"), cfg) is None
+    assert check_ollama_digest(SimpleNamespace(name="qwen4:x", revision="zzz"), {}) is None
+
+
+def test_verifier_can_run_on_ollama(monkeypatch):
+    from baselines.llm import OllamaLLM
+    from baselines.run import load_verifier
+    calls = []
+
+    def fake_post(self, path, body):
+        calls.append((self.name, path))
+        if path == "/api/show":
+            return {"digest": "g26", "capabilities": ["completion"]}
+        return {"message": {"content": '{"status": "supported", "feedback": ""}'},
+                "prompt_eval_count": 50, "eval_count": 9}
+
+    monkeypatch.setattr(OllamaLLM, "_post", fake_post)
+    cfg = {"verifier": "gemma4:26b", "verifier_backend": "ollama", "ollama_digests": {"gemma4:26b": "g26"}}
+    v = load_verifier("gemma", cfg, "http://x:1")
+    verdict = v("q", [], Step("", "q", "Night Harbor was directed by Elena Marsh.", ["p1"]),
+                [{"passage_id": "p1", "text": "Night Harbor (2004) was directed by Elena Marsh."}])
+    assert verdict.supported and verdict.checked_by == "model" and verdict.input_tokens == 50
+    assert v.resolved_revision == "g26" and ("gemma4:26b", "/api/chat") in calls
+    with pytest.raises(SystemExit):
+        load_verifier("gemma", {**cfg, "ollama_digests": {"gemma4:26b": "other"}}, "http://x:1")
+
+
+def test_reasoning_verifier_settings_reach_ollama(monkeypatch):
+    from baselines.llm import OllamaLLM
+    from baselines.run import load_verifier
+    sent = []
+
+    def fake_post(self, path, body):
+        sent.append(body)
+        if path == "/api/show":
+            return {"digest": "oss", "capabilities": ["completion", "thinking"]}
+        return {"message": {"content": '{"status": "supported", "feedback": ""}', "thinking": "..."},
+                "prompt_eval_count": 40, "eval_count": 300}
+
+    monkeypatch.setattr(OllamaLLM, "_post", fake_post)
+    v = load_verifier("gemma", {"verifier": "gpt-oss:20b", "verifier_backend": "ollama", "verifier_think": "low",
+                                "verifier_max_new_tokens": 1024}, "http://x:1")
+    assert v.max_new_tokens == 1024
+    verdict = v("q", [], Step("", "q", "Night Harbor was directed by Elena Marsh.", ["p1"]),
+                [{"passage_id": "p1", "text": "Night Harbor was directed by Elena Marsh."}])
+    assert verdict.supported and verdict.output_tokens == 300
+    assert sent[-1]["think"] == "low" and sent[-1]["options"]["num_predict"] == 1024
+
+
+def test_eval_config_pins_both_ollama_models():
+    from pathlib import Path
+
+    import yaml
+    cfg = yaml.safe_load((Path(__file__).resolve().parents[1] / "configs" / "eval_mpr.yaml").read_text())
+    assert cfg["verifier_backend"] == "ollama" and cfg["top_k"] == 10
+    assert set(cfg["ollama_digests"]) == {"qwen4:35b-a3b-q4_K_M", cfg["verifier"]}

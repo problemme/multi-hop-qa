@@ -54,7 +54,7 @@ class GemmaVerdict(Verdict):
     model: str = ""
     revision: str | None = None
     parse_failed: bool = False
-    checked_by: str = "gemma"  # "code" when verification.calc decided without calling Gemma
+    checked_by: str = "model"  # "code" when verification.calc decided without calling the model
 
 
 _DECODER = json.JSONDecoder()
@@ -110,8 +110,10 @@ class GemmaVerifier:
     """A callable verifier with lazy model loading and an injectable completion backend."""
 
     def __init__(self, model: str = DEFAULT_MODEL, revision: str | None = None, *,
-                 dtype: str = "auto", backend=None, check_calculations: bool = True):
+                 dtype: str = "auto", backend=None, check_calculations: bool = True,
+                 max_new_tokens: int = MAX_NEW_TOKENS):
         self.name = model
+        self.max_new_tokens = max_new_tokens  # reasoning models need room for their thinking too
         self.check_calculations = check_calculations
         self.revision = revision
         self.dtype = dtype
@@ -145,10 +147,15 @@ class GemmaVerifier:
         if not evidence:
             return GemmaVerdict(INSUFFICIENT, "Find a passage that directly answers this hop.")
 
+        facts = [step.answer for step in history if not is_non_answer(step.answer)] + checked
+        return self._judge(claim, candidate.subquestion.strip(), facts, evidence)
+
+    def _judge(self, claim: str, task: str, facts: list[str], evidence: list[dict]) -> GemmaVerdict:
+        """The model's verdict on claim, after the code checks. Subclasses swap the model."""
         data = {"claim": claim}
-        if candidate.subquestion.strip():
-            data["task"] = candidate.subquestion
-        data["established_facts"] = [step.answer for step in history if not is_non_answer(step.answer)] + checked
+        if task:
+            data["task"] = task
+        data["established_facts"] = facts
         data["passages"] = evidence
         messages = [
             {"role": "system", "content": INSTRUCTIONS},
@@ -156,7 +163,7 @@ class GemmaVerifier:
         ]
         if self._backend is None:
             self._backend = _GemmaBackend(self.name, self.revision, self.dtype)
-        result = self._backend.complete(messages, max_new_tokens=MAX_NEW_TOKENS)
+        result = self._backend.complete(messages, max_new_tokens=self.max_new_tokens)
         parsed = _parse(result.text)
         verdict = parsed or Verdict(INSUFFICIENT, UNPARSED_FEEDBACK)
         return GemmaVerdict(verdict.status, verdict.feedback, result.input_tokens, result.output_tokens,

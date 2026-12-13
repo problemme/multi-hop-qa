@@ -84,7 +84,7 @@ def test_gemma_checks_the_rest_with_the_calculation_as_a_fact():
     claim = 'Ringo Starr married Barbara Bach. "Barbara" has 7 letters.'
     v = GemmaVerifier(backend=backend)("q", [], Step("", "q", claim, ["p1"]), PASSAGES)
     prompt = json.loads(backend.calls[0][1]["content"])
-    assert v.supported and v.checked_by == "gemma"
+    assert v.supported and v.checked_by == "model"
     assert prompt["claim"] == "Ringo Starr married Barbara Bach."
     assert prompt["established_facts"] == ['"Barbara" has 7 letters.']
 

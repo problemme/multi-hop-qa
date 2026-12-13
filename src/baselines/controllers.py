@@ -218,7 +218,13 @@ class Controller:
         step, final, _ = regenerate(new_query or candidate.query)
         if final is not None:
             return "final", final
-        return "step", step or candidate
+        if step is None or (P.is_non_answer(step.answer) and not P.is_non_answer(candidate.answer)):
+            # The extra search must not throw away a found answer. Without this, 18 of 98 control
+            # repairs on the MPR pilot turned an answer into "Not found", and react+rewrite hit
+            # max_misses on 18 of 45 questions. +verify only replaces a step the verifier rejected.
+            ep.note(type="control_kept_original")
+            return "step", candidate
+        return "step", step
 
 
 class IRCoT(Controller):

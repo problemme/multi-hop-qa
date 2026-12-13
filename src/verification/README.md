@@ -19,10 +19,25 @@ dates, and arithmetic written as `a op b = c`. Gemma rejected correct ones as
 missing from the passages (job 80476). A wrong result is contradicted, with the
 right value as feedback. A sentence that only states a calculation, or a
 calculation on part of a name ("Ringo Starr's first name "Ringo" has 5 letters"),
-is accepted without calling Gemma (`checked_by: "code"` in the trace). Any other
+is accepted without calling Gemma (`checked_by: "code"` in the trace; `"model"` otherwise). Any other
 sentence goes to Gemma, with the checked results added to `established_facts`.
 Set `verifier_check_calculations: false` in the config to turn the check off
 for an ablation.
+
+## Other verifier models
+
+The config can swap the verifier without code changes:
+
+- `verifier_backend: ollama` with an Ollama tag in `verifier` (e.g. `gemma4:26b`) asks the Ollama server the
+  generator uses. Needed for models too large for FP16 beside the generator on one 48 GB GPU. Pin the tag in
+  `ollama_digests` to stop runs that get other weights.
+- `verifier_kind: minicheck` with `verifier: bespoke-minicheck:7b-fp16` uses `minicheck.py`: MiniCheck's own
+  yes/no prompt per claim sentence, after the same code checks. It gives no feedback of its own.
+- `verifier_think` (`false`, `true`, `"low"`, `"medium"`, `"high"`) and `verifier_max_new_tokens` are for
+  reasoning models such as `gpt-oss:20b`, whose thinking counts against the output budget.
+
+Results for six verifiers on the 90-question pilot are in docs/baselines.md §8; the full 900-question run
+with `gemma4:26b` (configs/eval_mpr.yaml) is in §9.
 
 ## Run on Colab or RTX 8000
 
