@@ -38,7 +38,9 @@ PYTHONPATH=src python -m baselines.run --dataset mpr --users 0 1 2 --method reac
 | `--log-prompts` | also store full prompts in the trace (large) |
 
 Re-running with the same `--out` skips questions already written, so an interrupted session
-resumes. Questions that raise an error are printed and not written, so the next run retries them.
+resumes. With `--backend ollama`, a request that fails with HTTP 5xx, a dropped connection or a timeout
+is retried after 5, 20 and 60 s, and the run stops if a tag listed in the config's `ollama_digests`
+serves other weights. Questions that raise an error are printed and not written, so the next run retries them.
 
 From Python:
 
@@ -71,7 +73,7 @@ changes), `config`. Extras:
   `{"type": "llm", "purpose": "step|propose|action|answer|final|rewrite", "output", "input_tokens", "output_tokens"}`,
   `{"type": "retrieve", "query", "passage_ids", "scores"}`,
   `{"type": "verdict", "candidate", "status", "feedback"}`,
-  `{"type": "repair", "attempt", "query"}` (`"control": true` in `+rewrite` runs), `{"type": "action_retry", "action"}`, `{"type": "unverified_miss", "answer"}`, `{"type": "parse_error", "detail"}`,
+  `{"type": "repair", "attempt", "query"}` (`"control": true` in `+rewrite` runs), `{"type": "action_retry", "action"}`, `{"type": "control_kept_original"}`, `{"type": "unverified_miss", "answer"}`, `{"type": "parse_error", "detail"}`,
   `{"type": "normalize_answer", "raw", "normalized"}`.
   Rejected candidates appear only here, never in `steps`.
 - `seconds`: wall time for the question.
@@ -115,7 +117,9 @@ verified condition lists the verifier in `model_revisions`, even if it never rea
 
 **Retrieval-matched control** (`--control`, method `ircot+rewrite` / `react+rewrite`). No verifier:
 every hop gets one query rewrite (with fixed feedback "Search again for more direct evidence"), one extra
-retrieval and a regenerated step, which is accepted unchecked. This is the most extra retrieval `+verify`
+retrieval and a regenerated step, which is accepted unchecked, except that a regenerated "Not found"
+never replaces a found answer (trace event `control_kept_original`; before this, 18 of 98 control repairs on
+the MPR pilot did, and `react+rewrite` hit `max_misses` on 18 of 45). This is the most extra retrieval `+verify`
 can do (every hop rejected once), so if `+verify` beats `+rewrite`, the gain is not just from searching
 more. Compare `ircot_verify:ircot_rewrite` as well as `ircot_verify:ircot`.
 
@@ -135,15 +139,16 @@ Free-text answers (all of MEQA so far) are left alone.
 `pytest -q tests/test_baselines.py` uses a scripted LLM and a fake retriever (plus a tiny real BM25
 index if scipy is installed). It checks parsing, both controllers, repair then accept, abstain after one
 repair, the six-hop limit, article scope, that gold fields never reach a prompt, runner resume, the
-`+rewrite` control, the ReAct action retry and the config overrides. Not covered: real Qwen output; the
+`+rewrite` control (including keeping a found answer), the ReAct action retry, the config overrides,
+Ollama retries and the digest pin. Not covered: real Qwen output; the
 prompts were tuned on the Turing pilots (§6–8).
 
 ## 5. Open decisions (need team agreement)
 
 1. **MEQA scope.** Default here is `article` (retrieve within the question's own article), following
    the retrieval module's suggestion (docs/retrieval.md §6.1); use `--scope corpus` for the stress test.
-2. **Pinned Qwen revision.** `generator_revision` in `configs/pilot.yaml` is still `null`. The runner
-   records the commit actually loaded, but pin it before the evaluation runs.
+2. **Generator.** `configs/pilot.yaml` pins `Qwen/Qwen3.5-4B` at `851bf6e` (Transformers backend) and the
+   Ollama digest of `qwen4:35b-a3b-q4_K_M` (all Turing pilots). Which one the final runs use is still open.
 3. **Verifier interface.** The controllers own the repair loop (query rewrite by Qwen, using the
    verifier's feedback). If the verification module wants to own repair instead, it can subclass
    `Controller._check`.
@@ -220,7 +225,7 @@ MPR, 45 pilot questions (users 0–2, hops 3–5), EM % (jobs 80490–80492, `to
 | ReAct | 53.3 | 26.7 | 46.7 |
 
 Verify vs plain is within noise (IRCoT p = 0.90, ReAct p = 0.39). In `react+rewrite`, 18 of 45 runs hit
-`max_misses`: the control's repair searches count as misses, which is unfair to it and still to fix.
+`max_misses`: the control often replaced a found answer with "Not found". Fixed since (§3).
 Repeat runs differ by about ±6 EM on 50 questions even with greedy decoding.
 
 `top_k` sweep, 90 MPR dev questions (10 per user × hop, seed 42, not the pilot; jobs 80493–80494), plain
@@ -231,4 +236,22 @@ conditions, 89 questions shared by both runs (one Ollama HTTP 500 at `top_k` 5):
 | IRCoT, k 5 → 10 | 33.7 → 39.3 (p = 0.36) | 43.4 → 56.4 | 0 → 0 | 3,849 → 4,533 |
 | ReAct, k 5 → 10 | 39.3 → 52.8 (p = 0.013) | 57.2 → 71.4 | 18.0 → 10.1 | 3,863 → 5,364 |
 
-So `configs/pilot.yaml` now uses `top_k: 10`. Not yet measured with the verifier.
+So `configs/pilot.yaml` now uses `top_k: 10`.
+
+All six conditions at `top_k` 10 on the same 90 dev questions (plain from job 80494; verify and the fixed
+control from jobs 80495–80496, with Ollama retries and the digest pin; no errors):
+
+| | EM % | abstained % | evidence recall % | tokens / question |
+|---|---|---|---|---|
+| IRCoT | 38.9 | 0 | 56.3 | 4,553 |
+| IRCoT + rewrite | 47.8 | 0 | 70.4 | 9,423 |
+| IRCoT + verify | 35.6 | 25.6 | 61.0 | 9,376 |
+| ReAct | 52.2 | 10.0 | 71.2 | 5,354 |
+| ReAct + rewrite | 46.7 | 13.3 | 68.0 | 7,667 |
+| ReAct + verify | 45.6 | 20.0 | 63.6 | 6,462 |
+
+Paired EM differences: IRCoT + verify vs IRCoT −3.3 (p = 0.56), vs IRCoT + rewrite −12.2 (p = 0.04);
+ReAct + verify vs ReAct −6.7 (p = 0.24), vs ReAct + rewrite −1.1 (p = 0.91). With the control fixed,
+`react+rewrite` stops on `max_misses` in 24 of 90 runs (`react+verify`: 21), and kept a found answer 28 times.
+Verification does not raise EM over either baseline yet; its cost is abstention (IRCoT: 23 of 90 runs
+end on `unsupported_step`). Tables in outputs/eval/mpr_k10_dev90.

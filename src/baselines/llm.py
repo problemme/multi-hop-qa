@@ -100,10 +100,13 @@ class OllamaLLM:
     """
 
     def __init__(self, model: str, base_url: str = "http://127.0.0.1:11434", num_thread: int | None = None,
-                 seed: int = 42, timeout: float = 300, enable_thinking: bool = False):
+                 seed: int = 42, timeout: float = 300, enable_thinking: bool = False,
+                 retry_waits: tuple[float, ...] = (5, 20, 60)):
         import json
+        import time
         import urllib.request
-        self._json, self._req = json, urllib.request
+        self._json, self._req, self._sleep = json, urllib.request, time.sleep
+        self.retry_waits = retry_waits
         self.name = model
         self.base_url = base_url.rstrip("/")
         self.num_thread = num_thread
@@ -116,10 +119,27 @@ class OllamaLLM:
         self.enable_thinking = enable_thinking
 
     def _post(self, path: str, body: dict) -> dict:
-        req = self._req.Request(self.base_url + path, data=self._json.dumps(body).encode(),
-                                headers={"Content-Type": "application/json"})
-        with self._req.urlopen(req, timeout=self.timeout) as r:
-            return self._json.loads(r.read())
+        """POST with retries on server errors (HTTP 5xx), dropped connections and timeouts.
+
+        Ollama sometimes answers 500 for one request and then recovers (MPR top_k sweep, job 80493:
+        one question lost). Client errors (4xx) are not retried: the same request would fail again.
+        """
+        import urllib.error
+        data = self._json.dumps(body).encode()
+        for wait in (*self.retry_waits, None):
+            req = self._req.Request(self.base_url + path, data=data,
+                                    headers={"Content-Type": "application/json"})
+            try:
+                with self._req.urlopen(req, timeout=self.timeout) as r:
+                    return self._json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                if e.code < 500 or wait is None:
+                    raise
+            except (urllib.error.URLError, ConnectionError, TimeoutError):
+                if wait is None:
+                    raise
+            self._sleep(wait)
+        raise AssertionError("unreachable")
 
     def _digest_from_tags(self, model: str) -> str | None:
         with self._req.urlopen(self.base_url + "/api/tags", timeout=self.timeout) as r:

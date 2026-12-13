@@ -1,7 +1,10 @@
 generator: Qwen/Qwen3.5-4B
 verifier: google/gemma-4-E2B-it
 # Resolve and pin exact model revisions before evaluation.
-generator_revision: null
+generator_revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a   # Qwen/Qwen3.5-4B main, 2026-03-02
+# --backend ollama: the run stops if a listed tag serves other weights. Every Turing pilot used this one.
+ollama_digests:
+  qwen4:35b-a3b-q4_K_M: 2590105c1e3ff8b0af8a47323af2ad954b1d4d547ff93b56ec765f9967d397cd
 verifier_revision: 4adf15748de9e1a0097b6274cee9c15836c41c37   # used in every pilot run so far
 verifier_check_calculations: true   # check ASCII/binary/letter counts/dates/arithmetic in code, not Gemma
 # Quadro RTX 8000 (Turing) pilot uses FP16 for both Transformers models.

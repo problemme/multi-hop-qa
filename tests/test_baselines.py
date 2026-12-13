@@ -235,6 +235,36 @@ def test_ollama_sends_think_only_to_thinking_models(monkeypatch, capabilities, e
     assert out.text == "So the answer is: 4" and llm.revision == "abc"
 
 
+def test_ollama_retries_server_errors_but_not_client_errors(monkeypatch):
+    import io
+    import urllib.error
+    import urllib.request
+    from baselines.llm import OllamaLLM
+    replies = []
+
+    def fake_urlopen(req, timeout=None):
+        r = replies.pop(0)
+        if isinstance(r, int):
+            raise urllib.error.HTTPError(req.full_url, r, "err", {}, io.BytesIO(b""))
+        return io.BytesIO(json.dumps(r).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    replies[:] = [500, {"digest": "abc"}, 503, 500,
+                  {"message": {"content": "ok"}, "prompt_eval_count": 1, "eval_count": 1}]
+    llm = OllamaLLM("m", retry_waits=(0, 0, 0))
+    waits = []
+    llm._sleep = waits.append
+    assert llm.complete([{"role": "user", "content": "q"}]).text == "ok"
+    assert waits == [0, 0] and not replies
+    replies[:] = [500, 500, 500, 500]
+    with pytest.raises(urllib.error.HTTPError):
+        llm.complete([{"role": "user", "content": "q"}])
+    replies[:] = [400, {"message": {"content": "never"}}]
+    with pytest.raises(urllib.error.HTTPError):
+        llm.complete([{"role": "user", "content": "q"}])
+    assert len(replies) == 1
+
+
 @pytest.mark.parametrize("raw, expected", [
     ("January 3, 1867", "1867-01-03"),
     ("27 June 1945", "1945-06-27"),
@@ -383,6 +413,20 @@ def test_retrieval_matched_control_repairs_every_hop_without_a_verifier():
         ReAct(llm, r, verifier=lambda *a: Verdict("supported"), repair_all=True)
 
 
+def test_control_keeps_a_found_answer_when_the_extra_search_finds_nothing():
+    llm = ScriptedLLM([
+        "Thought: Which film?\nAction: Search[Kam Heskin]",
+        "Kam Heskin played Paige Morgan in The Prince and Me.",
+        "Query: Paige Morgan actress film",
+        "Not found in the passages.",
+        "Thought: Done.\nAction: Finish[The Prince and Me]",
+    ])
+    run = ReAct(llm, FakeRetriever(), repair_all=True).run(Q)
+    assert run.steps[0].answer == "Kam Heskin played Paige Morgan in The Prince and Me."
+    assert any(e["type"] == "control_kept_original" for e in run.trace)
+    assert run.final_answer == "The Prince and Me"
+
+
 def test_runs_list_the_verifier_even_when_it_was_never_called():
     class Named:
         name, resolved_revision = "gemma-test", "abc123"
@@ -414,3 +458,13 @@ def test_cli_overrides_and_control(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         R.main(["--dataset", "morehopqa", "--method", "react", "--index-root", str(root), "--out",
                 str(tmp_path / "o.jsonl"), "--fake-llm", "--control", "--verifier", "gemma"])
+
+
+def test_ollama_digest_must_match_the_pinned_one():
+    from types import SimpleNamespace
+    from baselines.run import check_ollama_digest
+    cfg = {"ollama_digests": {"qwen4:x": "abc"}}
+    assert check_ollama_digest(SimpleNamespace(name="qwen4:x", revision="abc"), cfg) is None
+    assert "config pins abc" in check_ollama_digest(SimpleNamespace(name="qwen4:x", revision="zzz"), cfg)
+    assert check_ollama_digest(SimpleNamespace(name="other", revision="zzz"), cfg) is None
+    assert check_ollama_digest(SimpleNamespace(name="qwen4:x", revision="zzz"), {}) is None

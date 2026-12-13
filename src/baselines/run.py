@@ -50,6 +50,19 @@ def code_commit() -> str:
         return "unknown"
 
 
+def check_ollama_digest(llm, cfg: dict) -> str | None:
+    """An error message if the served model's digest differs from the one pinned in the config.
+
+    configs/pilot.yaml `ollama_digests` maps Ollama tags to the content digest of the weights used in
+    the pilots. A tag can be re-pulled with different weights, so a mismatch stops the run.
+    """
+    pinned = (cfg.get("ollama_digests") or {}).get(llm.name)
+    if pinned and llm.revision != pinned:
+        return (f"{llm.name}: Ollama serves digest {llm.revision}, config pins {pinned}. "
+                "Pull the pinned weights or update ollama_digests.")
+    return None
+
+
 def load_config(path: str | None) -> dict:
     if not path:
         return {}
@@ -213,6 +226,8 @@ def main(argv: list[str] | None = None) -> None:
         if not args.model:
             sys.exit("--model (an Ollama tag) is required with --backend ollama")
         llm = OllamaLLM(args.model, args.ollama_url, num_thread=args.num_thread, seed=cfg.get("seed", 42))
+        if problem := check_ollama_digest(llm, cfg):
+            sys.exit(problem)
     else:
         try:
             import torch
