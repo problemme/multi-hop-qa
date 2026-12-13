@@ -95,12 +95,15 @@ class OllamaLLM:
     otherwise Ollama reloads the model. The context length is set on the server
     (OLLAMA_CONTEXT_LENGTH), not per request, for the same reason.
 
+    enable_thinking may also be a reasoning effort ("low", "medium", "high") for models such as gpt-oss,
+    which always reason and take a level instead of on/off.
+
     Thinking is off by default, matching QwenLLM(enable_thinking=False). The `think` flag is sent only
     to models that report the "thinking" capability, because Ollama rejects it for other models.
     """
 
     def __init__(self, model: str, base_url: str = "http://127.0.0.1:11434", num_thread: int | None = None,
-                 seed: int = 42, timeout: float = 300, enable_thinking: bool = False,
+                 seed: int = 42, timeout: float = 300, enable_thinking: bool | str = False,
                  retry_waits: tuple[float, ...] = (5, 20, 60)):
         import json
         import time

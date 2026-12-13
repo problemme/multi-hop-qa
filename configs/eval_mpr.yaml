@@ -1,0 +1,19 @@
+# Full MPR evaluation (2026-12-13, docs/baselines.md §9): Turing jobs 80508-80510 and 80526.
+# Run with --backend ollama: generator and verifier share one Ollama server on one 48 GB RTX 8000.
+generator: Qwen/Qwen3.5-4B   # Transformers fallback only; the run used the Ollama tag below via --model
+verifier: gemma4:26b
+verifier_backend: ollama
+verifier_check_calculations: true
+generator_revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+# The run stops if a listed tag serves other weights (digests as recorded in every output line).
+ollama_digests:
+  qwen4:35b-a3b-q4_K_M: 2590105c1e3ff8b0af8a47323af2ad954b1d4d547ff93b56ec765f9967d397cd
+  gemma4:26b: 001e5dafc3c77684c2307ebc6ab8e336e10c9b18eca52acf547d72fc83c3ca8c
+inference_dtype: float16
+retriever: bm25
+top_k: 10
+max_hops: 6
+max_repairs_per_hop: 1
+max_misses: 2
+seed: 42
+pilot_size: 50

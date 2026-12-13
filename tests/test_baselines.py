@@ -468,3 +468,57 @@ def test_ollama_digest_must_match_the_pinned_one():
     assert "config pins abc" in check_ollama_digest(SimpleNamespace(name="qwen4:x", revision="zzz"), cfg)
     assert check_ollama_digest(SimpleNamespace(name="other", revision="zzz"), cfg) is None
     assert check_ollama_digest(SimpleNamespace(name="qwen4:x", revision="zzz"), {}) is None
+
+
+def test_verifier_can_run_on_ollama(monkeypatch):
+    from baselines.llm import OllamaLLM
+    from baselines.run import load_verifier
+    calls = []
+
+    def fake_post(self, path, body):
+        calls.append((self.name, path))
+        if path == "/api/show":
+            return {"digest": "g26", "capabilities": ["completion"]}
+        return {"message": {"content": '{"status": "supported", "feedback": ""}'},
+                "prompt_eval_count": 50, "eval_count": 9}
+
+    monkeypatch.setattr(OllamaLLM, "_post", fake_post)
+    cfg = {"verifier": "gemma4:26b", "verifier_backend": "ollama", "ollama_digests": {"gemma4:26b": "g26"}}
+    v = load_verifier("gemma", cfg, "http://x:1")
+    verdict = v("q", [], Step("", "q", "Night Harbor was directed by Elena Marsh.", ["p1"]),
+                [{"passage_id": "p1", "text": "Night Harbor (2004) was directed by Elena Marsh."}])
+    assert verdict.supported and verdict.checked_by == "model" and verdict.input_tokens == 50
+    assert v.resolved_revision == "g26" and ("gemma4:26b", "/api/chat") in calls
+    with pytest.raises(SystemExit):
+        load_verifier("gemma", {**cfg, "ollama_digests": {"gemma4:26b": "other"}}, "http://x:1")
+
+
+def test_reasoning_verifier_settings_reach_ollama(monkeypatch):
+    from baselines.llm import OllamaLLM
+    from baselines.run import load_verifier
+    sent = []
+
+    def fake_post(self, path, body):
+        sent.append(body)
+        if path == "/api/show":
+            return {"digest": "oss", "capabilities": ["completion", "thinking"]}
+        return {"message": {"content": '{"status": "supported", "feedback": ""}', "thinking": "..."},
+                "prompt_eval_count": 40, "eval_count": 300}
+
+    monkeypatch.setattr(OllamaLLM, "_post", fake_post)
+    v = load_verifier("gemma", {"verifier": "gpt-oss:20b", "verifier_backend": "ollama", "verifier_think": "low",
+                                "verifier_max_new_tokens": 1024}, "http://x:1")
+    assert v.max_new_tokens == 1024
+    verdict = v("q", [], Step("", "q", "Night Harbor was directed by Elena Marsh.", ["p1"]),
+                [{"passage_id": "p1", "text": "Night Harbor was directed by Elena Marsh."}])
+    assert verdict.supported and verdict.output_tokens == 300
+    assert sent[-1]["think"] == "low" and sent[-1]["options"]["num_predict"] == 1024
+
+
+def test_eval_config_pins_both_ollama_models():
+    from pathlib import Path
+
+    import yaml
+    cfg = yaml.safe_load((Path(__file__).resolve().parents[1] / "configs" / "eval_mpr.yaml").read_text())
+    assert cfg["verifier_backend"] == "ollama" and cfg["top_k"] == 10
+    assert set(cfg["ollama_digests"]) == {"qwen4:35b-a3b-q4_K_M", cfg["verifier"]}

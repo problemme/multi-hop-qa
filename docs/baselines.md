@@ -148,7 +148,8 @@ prompts were tuned on the Turing pilots (§6–8).
 1. **MEQA scope.** Default here is `article` (retrieve within the question's own article), following
    the retrieval module's suggestion (docs/retrieval.md §6.1); use `--scope corpus` for the stress test.
 2. **Generator.** `configs/pilot.yaml` pins `Qwen/Qwen3.5-4B` at `851bf6e` (Transformers backend) and the
-   Ollama digest of `qwen4:35b-a3b-q4_K_M` (all Turing pilots). Which one the final runs use is still open.
+   Ollama digest of `qwen4:35b-a3b-q4_K_M`. The full MPR evaluation (§9) used `qwen4:35b-a3b-q4_K_M` with
+   the `gemma4:26b` verifier (`configs/eval_mpr.yaml`); a Qwen3.5-4B run of the same questions is not done.
 3. **Verifier interface.** The controllers own the repair loop (query rewrite by Qwen, using the
    verifier's feedback). If the verification module wants to own repair instead, it can subclass
    `Controller._check`.
@@ -255,3 +256,78 @@ ReAct + verify vs ReAct −6.7 (p = 0.24), vs ReAct + rewrite −1.1 (p = 0.91).
 `react+rewrite` stops on `max_misses` in 24 of 90 runs (`react+verify`: 21), and kept a found answer 28 times.
 Verification does not raise EM over either baseline yet; its cost is abstention (IRCoT: 23 of 90 runs
 end on `unsupported_step`). Tables in outputs/eval/mpr_k10_dev90.
+
+### Verifier comparison (2026-12-13, top_k 10, same 90 MPR dev questions)
+
+Generator Qwen4 throughout; only the verifier changes (jobs 80499–80507). EM %, abstained % in brackets:
+
+| verifier | backend | IRCoT + verify | ReAct + verify |
+|---|---|---|---|
+| (plain, no verifier) | | 38.9 (0) | 52.2 (10) |
+| (rewrite control) | | 47.8 (0) | 46.7 (13) |
+| Gemma 4 E2B | Transformers FP16 | 35.6 (26) | 45.6 (20) |
+| Gemma 4 E4B | Transformers FP16 | 35.6 (23) | 47.8 (16) |
+| Gemma 4 26B-A4B | Ollama q4 | **47.8 (8)** | 47.8 (17) |
+| Qwen4 (the generator itself) | Ollama q4 | 43.3 (9) | 45.6 (18) |
+| Bespoke-MiniCheck-7B | Ollama FP16 | 31.1 (36) | 38.9 (33) |
+| gpt-oss-20b, reasoning effort low | Ollama MXFP4 | 44.4 (19) | 45.6 (21) |
+
+- Only a large step in size helps: E2B and E4B are the same; Gemma 26B is +8.9 over plain IRCoT (p = 0.10)
+  and ties the rewrite control (p = 1.0). No verifier beats plain ReAct or either rewrite control.
+- A separate model beats self-checking at similar size on IRCoT (26B 47.8 vs Qwen4 self 43.3, n.s.).
+- MiniCheck is significantly worse (IRCoT −16.7 vs rewrite, p = 0.005; ReAct −13.3 vs plain, p = 0.01): it
+  checks grounding only, so it rejects IRCoT steps that reason or calculate in words.
+- Reasoning first (gpt-oss) does not beat Gemma 26B (−3.3 IRCoT, −2.2 ReAct, n.s.) and abstains more.
+- Cost: Gemma 26B adds about 3.4k tokens and 3 s per IRCoT question, less than the rewrite control.
+
+Settings for these runs: `verifier_backend: ollama` (Gemma 26B, Qwen4, MiniCheck, gpt-oss on the same Ollama
+server as the generator), `verifier_kind: minicheck`, `verifier_think: low` and `verifier_max_new_tokens: 1024`
+(gpt-oss). See src/verification/README.md. Tables in outputs/eval/mpr_k10_verifiers.
+
+
+## 9. Full MPR evaluation (2026-12-13, eval fold, n = 900)
+
+The main result. 900 questions from `splits/mpr_qids/eval.txt` (the whole MPR test fold for users 0–2 and
+hops 3–5, 300 per hop count), generator `qwen4:35b-a3b-q4_K_M` and verifier `gemma4:26b`, both on one
+Ollama server ([configs/eval_mpr.yaml](../configs/eval_mpr.yaml)); top_k 10. Turing jobs 80508 (plain),
+80509 (verify), 80510 (rewrite); one ReAct rewrite question hit an Ollama 500 after all retries (its
+tool-call parser failed on the output) and was filled by resume in job 80526. 5,400 rows, 0 scoring warnings.
+
+| condition | EM % [95% CI] | abstained % | tokens / q | latency / q |
+|---|---|---|---|---|
+| IRCoT | 33.4 [30.4, 36.6] | 0.0 | 4,624 | 4.0 s |
+| IRCoT + verify | 33.6 [30.4, 36.7] | 14.1 | 8,212 | 6.5 s |
+| IRCoT + rewrite | **46.8** [43.6, 50.0] | 0.0 | 9,462 | 8.7 s |
+| ReAct | 43.8 [40.4, 47.0] | 12.7 | 4,648 | 5.2 s |
+| ReAct + verify | 45.4 [42.2, 48.7] | 17.1 | 7,256 | 7.2 s |
+| ReAct + rewrite | 46.0 [42.7, 49.2] | 10.6 | 7,523 | 8.2 s |
+
+Paired bootstrap (same questions, 10,000 resamples), EM difference:
+
+| new vs baseline | ΔEM | 95% CI | p | fixed / broken |
+|---|---|---|---|---|
+| IRCoT + verify vs IRCoT | +0.1 | [−2.8, +3.0] | 0.96 | 92 / 91 |
+| ReAct + verify vs ReAct | +1.7 | [−1.0, +4.4] | 0.23 | 84 / 69 |
+| IRCoT + verify vs IRCoT + rewrite | −13.2 | [−16.8, −9.7] | <0.001 | 81 / 200 |
+| ReAct + verify vs ReAct + rewrite | −0.6 | [−3.3, +2.2] | 0.73 | 78 / 83 |
+| IRCoT + rewrite vs IRCoT | +13.3 | [+9.9, +16.9] | <0.001 | 199 / 79 |
+| ReAct + rewrite vs ReAct | +2.2 | [−0.6, +5.0] | 0.13 | 92 / 72 |
+| ReAct vs IRCoT | +10.3 | [+6.6, +14.0] | <0.001 | 202 / 109 |
+
+**Conclusion.** Step verification with an off-the-shelf LLM judge does not raise EM over either method, and
+on IRCoT it is 13 points below the retrieval-matched rewrite control. The IRCoT gain comes from the extra
+retrieval, not from the checking. The method matters more than the verifier (ReAct +10 over IRCoT).
+
+- Rejections cancel out: verify fixes 92 IRCoT questions and breaks 91. It rejects often even when the
+  run still ends correct (`correct_but_rejected`: 101 IRCoT, 141 ReAct, each costing a repair), and 48 / 46
+  wrong answers ended on a "supported" verdict. These are triage labels, not hand-checked error rates.
+- It works only as an abstention filter: IRCoT + verify is right on 39% of the questions it answers, vs
+  33% for plain IRCoT.
+- The pilot did not hold up: on the 90 dev questions Gemma 26B was +8.9 over plain IRCoT (p = 0.10);
+  on the 900 eval questions it is +0.1. Use the eval fold for claims.
+- By hop count (EM): 4-hop questions are hardest for every condition (IRCoT 29.7, rewrite 42.7, ReAct 31.3).
+
+Limits: one generator, BM25 only, one dataset; only Gemma 26B ran on the full fold (six verifiers on the
+pilot, §8); the verifier is prompted, not trained. Related work and how it compares: docs/related_work.md.
+Tables, per-hop splits, failure categories and per-question flips: outputs/eval/mpr_eval_full
+(runs in outputs/runs/mpr-eval-k10).

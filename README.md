@@ -28,9 +28,9 @@ runner (`baselines.run --dataset mpr`) are implemented.
   separate setting.
 
 See [retrieval documentation](docs/retrieval.md#7-mpr-main-experiments) for MPR
-preparation and loading. Users 0–2 and hop counts 3–5 are the documented proposed
-main-experiment subset; the final subset and shared question IDs still need to be
-recorded. Do not treat this proposal as a record of completed runs.
+preparation and loading. The main experiment uses users 0–2 and hop counts 3–5:
+all 900 test-fold questions (`eval.txt` from `evaluation.splits`) for results and
+the 900 dev-fold questions for tuning.
 
 ## Workflow
 
@@ -60,8 +60,9 @@ verification; an IRCoT final answer generated during repair is verified.
 ## Models and evaluation
 
 The default [pilot config](configs/pilot.yaml) specifies `Qwen/Qwen3.5-4B` as
-generator and `google/gemma-4-E2B-it` as verifier. Documented pilot runs also used
-other Qwen models through Ollama; record the actual model and backend for each run.
+generator and `google/gemma-4-E2B-it` as verifier. The full MPR evaluation used
+`qwen4:35b-a3b-q4_K_M` and the `gemma4:26b` verifier through Ollama
+([eval config](configs/eval_mpr.yaml)); record the actual model and backend for each run.
 Freeze model revisions and inference settings before comparisons; no fine-tuning.
 
 Report final-answer exact match (EM), token F1, evidence recall, abstention rate,
@@ -92,3 +93,11 @@ See CONTRIBUTING.md and docs/interfaces.md.
 Use individual Colab notebooks for development; use shared Drive for datasets and run artifacts.
 GitHub shares code, not GPU memory or runtime state.
 Never commit credentials, model weights, raw datasets, or large outputs.
+
+## Results
+
+On the 900 MPR eval questions, step verification does not raise exact match
+(IRCoT 33.4 → 33.6, ReAct 43.8 → 45.4, both n.s.), while the retrieval-matched
+rewrite control raises IRCoT to 46.8 (p < 0.001). Details in
+[docs/baselines.md §9](docs/baselines.md); related work in
+[docs/related_work.md](docs/related_work.md).

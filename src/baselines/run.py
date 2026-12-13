@@ -70,16 +70,33 @@ def load_config(path: str | None) -> dict:
     return yaml.safe_load(Path(path).read_text()) or {}
 
 
-def load_verifier(spec: str | None, cfg: dict | None = None):
+def load_verifier(spec: str | None, cfg: dict | None = None, ollama_url: str | None = None,
+                  num_thread: int | None = None):
+    """verifier_backend "hf" (default) loads Gemma with Transformers; "ollama" asks the Ollama server
+    at ollama_url for the tag in `verifier` (used for Gemma sizes too large for FP16 beside Qwen).
+    verifier_kind "minicheck" (Ollama only) uses MiniCheck's yes/no check instead of Gemma's prompt.
+    verifier_think (Ollama: false, true or "low"/"medium"/"high") and verifier_max_new_tokens tune
+    reasoning verifiers such as gpt-oss."""
     if not spec:
         return None
     if spec in {"gemma", "verification", "verification:verify"}:
         from verification import DEFAULT_MODEL, GemmaVerifier
 
         cfg = cfg or {}
-        return GemmaVerifier(cfg.get("verifier", DEFAULT_MODEL), cfg.get("verifier_revision"),
-                             dtype=cfg.get("inference_dtype", "auto"),
-                             check_calculations=cfg.get("verifier_check_calculations", True))
+        model = cfg.get("verifier", DEFAULT_MODEL)
+        check = cfg.get("verifier_check_calculations", True)
+        if cfg.get("verifier_backend", "hf") == "ollama":
+            backend = OllamaLLM(model, ollama_url or "http://127.0.0.1:11434", num_thread=num_thread,
+                                seed=cfg.get("seed", 42), enable_thinking=cfg.get("verifier_think", False))
+            if problem := check_ollama_digest(backend, cfg):
+                sys.exit(problem)
+            if cfg.get("verifier_kind") == "minicheck":
+                from verification.minicheck import MiniCheckVerifier
+                return MiniCheckVerifier(model, backend.revision, backend=backend, check_calculations=check)
+            budget = {"max_new_tokens": cfg["verifier_max_new_tokens"]} if "verifier_max_new_tokens" in cfg else {}
+            return GemmaVerifier(model, backend.revision, backend=backend, check_calculations=check, **budget)
+        return GemmaVerifier(model, cfg.get("verifier_revision"),
+                             dtype=cfg.get("inference_dtype", "auto"), check_calculations=check)
     module, _, func = spec.partition(":")
     return getattr(importlib.import_module(module), func or "verify")
 
@@ -236,7 +253,7 @@ def main(argv: list[str] | None = None) -> None:
             pass
         llm = QwenLLM(cfg.get("generator", "Qwen/Qwen3.5-4B"),
                       revision=cfg.get("generator_revision"), dtype=cfg.get("inference_dtype", "auto"))
-    controller = build_controller(args.method, llm, retriever, cfg, load_verifier(args.verifier, cfg), scope,
+    controller = build_controller(args.method, llm, retriever, cfg, load_verifier(args.verifier, cfg, args.ollama_url, args.num_thread), scope,
                                   args.log_prompts, repair_all=args.control)
     extra = {"dataset": args.dataset, "split": args.split, "scope": scope,
              "index_version": index_version, "generator": llm.name, "seed": cfg.get("seed"),
