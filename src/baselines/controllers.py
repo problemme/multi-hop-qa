@@ -55,7 +55,7 @@ def _as_verdict(v: Any) -> Verdict:
 
 
 class _Episode:
-    """Bookkeeping for one question: token counts, retrieval calls and the step log."""
+    """Bookkeeping for one whole process: token counts, retrieval calls and the step log."""
 
     def __init__(self, controller: "Controller", question: dict):
         self.c = controller

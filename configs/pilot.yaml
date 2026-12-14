@@ -12,7 +12,7 @@ inference_dtype: float16
 retriever: bm25
 top_k: 10           # MPR dev sweep (90 q): ReAct EM 39 -> 53, IRCoT 34 -> 39 vs top_k 5
 max_hops: 6
-max_repairs_per_hop: 1
+max_repairs_per_hop: 2
 max_misses: 2        # ReAct: misses in a row before a forced final answer
 seed: 42
 pilot_size: 50
