@@ -17,3 +17,5 @@ from .types import CONTRADICTED, INSUFFICIENT, SUPPORTED, Run, Step, Verdict
 
 __all__ = ["IRCoT", "ReAct", "CONTROLLERS", "QwenLLM", "ScriptedLLM", "Completion",
            "Run", "Step", "Verdict", "SUPPORTED", "CONTRADICTED", "INSUFFICIENT"]
+# controllers: "IRCoT", "ReAct", "CONTROLLERS",
+# LLMs:"QwenLLM", "ScriptedLLM", "Completion",
